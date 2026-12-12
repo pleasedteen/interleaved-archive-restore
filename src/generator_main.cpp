@@ -16,6 +16,9 @@
 //              [--seed N] [--fill HEXBYTES]
 //       Appends a single FRAG frame.  With --fill, payload is that literal hex
 //       string instead of synthetic bytes (used for conflict/overlap tests).
+//       The synthetic payload is generated and written in 1 MiB chunks with a
+//       streaming CRC (two deterministic passes), so --len 96M --out - writes
+//       one complete 96 MiB fragment to a pipe with O(chunk) peak RSS.
 //
 //   gwgen abort --out FILE --id N [--text S]
 //       Appends an ABORT frame.
@@ -63,13 +66,22 @@ uint64_t record_word(uint64_t seed, uint64_t rec, uint64_t off) {
 
 void fill_record(uint64_t seed, uint64_t rec, uint8_t* dst, uint64_t off, size_t len) {
     // Each byte is a pure function of its absolute offset, so a fragment can
-    // be generated directly without aligning to word boundaries.
+    // be generated directly without aligning to word boundaries.  All eight
+    // bytes of an aligned word come from one splitmix call (the per-byte
+    // expression in record_word is identical to extracting the word bytes).
     size_t done = 0;
+    uint64_t o = off;
     while (done < len) {
-        uint64_t o = off + done;
-        uint64_t w = record_word(seed, rec, o & ~7ull);
-        dst[done] = static_cast<uint8_t>(w >> (8 * (o & 7)));
-        ++done;
+        uint64_t base = o & ~uint64_t(7);
+        unsigned start = static_cast<unsigned>(o & 7u);
+        uint64_t w = record_word(seed, rec, base);
+        unsigned stop = 8;
+        size_t avail = len - done;
+        if (static_cast<size_t>(8 - start) > avail)
+            stop = start + static_cast<unsigned>(avail);
+        for (unsigned b = start; b < stop; ++b)
+            dst[done++] = static_cast<uint8_t>(w >> (8 * b));
+        o += static_cast<uint64_t>(stop - start);
     }
 }
 std::vector<uint8_t> payload_for(uint64_t seed, uint64_t rec, uint64_t seq, uint32_t len) {
@@ -94,10 +106,76 @@ void hash_record(uint64_t seed, uint64_t rec, uint64_t len, uint32_t* crc_out, u
     sha.final(sha_out);
 }
 
-void emit_header(std::vector<uint8_t>& out, uint8_t type, uint64_t rec, uint64_t seq,
-                 uint32_t payload_len, uint32_t payload_crc) {
-    uint8_t h[40];
-    std::memset(h, 0, sizeof h);
+struct Out {
+    std::string path;
+    FILE* f = nullptr;
+    bool stdio = false;
+    int fd = -1;
+    bool append = true;
+
+    void open() {
+        if (path == "-") {
+            stdio = true;
+            return;
+        }
+        fd = ::open(path.c_str(), O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC), 0644);
+        if (fd < 0) {
+            std::perror(path.c_str());
+            std::exit(2);
+        }
+        stdio = false;
+    }
+
+    void write_raw(const uint8_t* data, size_t len) {
+        size_t done = 0;
+        if (stdio) {
+            while (done < len) {
+                ssize_t w = ::write(1, data + done, len - done);
+                if (w <= 0) {
+                    if (w < 0 && errno == EINTR) continue;
+                    std::perror("stdout");
+                    std::exit(2);
+                }
+                done += static_cast<size_t>(w);
+            }
+            return;
+        }
+        while (done < len) {
+            ssize_t w = ::write(fd, data + done, len - done);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                std::perror(path.c_str());
+                std::exit(2);
+            }
+            done += static_cast<size_t>(w);
+        }
+    }
+
+    void write_bytes(const std::vector<uint8_t>& b) {
+        write_raw(b.data(), b.size());
+    }
+
+    // Stream `n` zero bytes (padding) without materialising them.
+    void write_zeros(size_t n) {
+        uint8_t z[64] = {};
+        while (n > 0) {
+            size_t k = std::min(n, sizeof z);
+            write_raw(z, k);
+            n -= k;
+        }
+    }
+
+    void close() {
+        if (fd >= 0) ::close(fd);
+        fd = -1;
+    }
+};
+
+// Fill the 40-byte frame header (all fields little-endian; header_crc covers
+// bytes [12, 40)).
+void build_header(uint8_t h[40], uint8_t type, uint64_t rec, uint64_t seq,
+                  uint32_t payload_len, uint32_t payload_crc) {
+    std::memset(h, 0, 40);
     h[0] = kMagic0;
     h[1] = kMagic1;
     h[2] = kMagic2;
@@ -120,68 +198,70 @@ void emit_header(std::vector<uint8_t>& out, uint8_t type, uint64_t rec, uint64_t
     h[9] = static_cast<uint8_t>(hc >> 8);
     h[10] = static_cast<uint8_t>(hc >> 16);
     h[11] = static_cast<uint8_t>(hc >> 24);
+}
+
+void emit_header(std::vector<uint8_t>& out, uint8_t type, uint64_t rec, uint64_t seq,
+                 uint32_t payload_len, uint32_t payload_crc) {
+    uint8_t h[40];
+    build_header(h, type, rec, seq, payload_len, payload_crc);
     out.insert(out.end(), h, h + 40);
 }
 
-struct Out {
-    std::string path;
-    FILE* f = nullptr;
-    bool stdio = false;
-    int fd = -1;
-    bool append = true;
-
-    void open() {
-        if (path == "-") {
-            stdio = true;
-            return;
+// Emit one FRAG frame whose payload is the deterministic slice
+// [seq, seq+len) of record `rec`, streaming it in fixed-size chunks.  The
+// payload CRC is computed in a first pass (the header must carry it before
+// the payload goes out), then the header is written and the bytes are
+// generated again in a second pass.  Peak RAM is one chunk, so a 96 MiB
+// single fragment -- written to a file or straight to a pipe -- keeps the
+// generator's peak RSS far below the 64 MiB ceiling.
+void emit_generated_frag(Out& out, uint64_t seed, uint64_t rec, uint64_t seq,
+                         uint64_t len, int64_t crc_override = -1,
+                         int64_t pad_override = -1) {
+    constexpr size_t kChunk = 1u << 20;
+    std::vector<uint8_t> chunk(kChunk);
+    uint32_t pcrc;
+    if (crc_override >= 0) {
+        pcrc = static_cast<uint32_t>(crc_override);
+    } else {
+        Crc32Stream crc;
+        uint64_t off = 0;
+        while (off < len) {
+            size_t n = static_cast<size_t>(std::min<uint64_t>(len - off, kChunk));
+            fill_record(seed, rec, chunk.data(), seq + off, n);
+            crc.update(chunk.data(), n);
+            off += n;
         }
-        fd = ::open(path.c_str(), O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC), 0644);
-        if (fd < 0) {
-            std::perror(path.c_str());
-            std::exit(2);
-        }
-        stdio = false;
+        pcrc = crc.final();
     }
-
-    void write_bytes(const std::vector<uint8_t>& b) {
-        if (stdio) {
-            size_t done = 0;
-            while (done < b.size()) {
-                ssize_t w = ::write(1, b.data() + done, b.size() - done);
-                if (w <= 0) {
-                    std::perror("stdout");
-                    std::exit(2);
-                }
-                done += static_cast<size_t>(w);
-            }
-            return;
-        }
-        size_t done = 0;
-        while (done < b.size()) {
-            ssize_t w = ::write(fd, b.data() + done, b.size() - done);
-            if (w < 0) {
-                if (errno == EINTR) continue;
-                std::perror(path.c_str());
-                std::exit(2);
-            }
-            done += static_cast<size_t>(w);
-        }
+    uint8_t h[40];
+    build_header(h, kTypeFrag, rec, seq, static_cast<uint32_t>(len), pcrc);
+    out.write_raw(h, sizeof h);
+    uint64_t off = 0;
+    while (off < len) {
+        size_t n = static_cast<size_t>(std::min<uint64_t>(len - off, kChunk));
+        fill_record(seed, rec, chunk.data(), seq + off, n);
+        out.write_raw(chunk.data(), n);
+        off += n;
     }
+    size_t pad = pad_override < 0 ? frame_pad(static_cast<uint32_t>(len))
+                                  : static_cast<size_t>(pad_override);
+    if (pad != 0) out.write_zeros(pad);
+}
 
-    void close() {
-        if (fd >= 0) ::close(fd);
-        fd = -1;
-    }
-};
-
-void emit_frag(Out& out, uint64_t rec, uint64_t seq, const std::vector<uint8_t>& payload) {
-    std::vector<uint8_t> b;
-    uint32_t crc = crc32_ieee(payload.data(), payload.size());
-    emit_header(b, kTypeFrag, rec, seq, static_cast<uint32_t>(payload.size()), crc);
-    b.insert(b.end(), payload.begin(), payload.end());
-    size_t pad = frame_pad(static_cast<uint32_t>(payload.size()));
-    b.insert(b.end(), pad, 0);
-    out.write_bytes(b);
+// Emit a FRAG frame carrying an already materialised payload (the --fill
+// literal path; hex arguments keep this small).
+void emit_frag_payload(Out& out, uint64_t rec, uint64_t seq,
+                       const std::vector<uint8_t>& payload, int64_t crc_override,
+                       int64_t pad_override) {
+    uint32_t crcv = crc_override < 0 ? crc32_ieee(payload.data(), payload.size())
+                                     : static_cast<uint32_t>(crc_override);
+    uint8_t h[40];
+    build_header(h, kTypeFrag, rec, seq, static_cast<uint32_t>(payload.size()), crcv);
+    out.write_raw(h, sizeof h);
+    out.write_raw(payload.data(), payload.size());
+    size_t pad = pad_override < 0 ? frame_pad(static_cast<uint32_t>(payload.size()))
+                                  : static_cast<size_t>(pad_override);
+    if (pad != 0) out.write_zeros(pad);
 }
 
 void emit_end(Out& out, uint64_t rec, uint64_t len, uint32_t crc, const uint8_t sha[32]) {
@@ -331,9 +411,8 @@ int cmd_make(int argc, char** argv) {
     if (!interleave) {
         for (size_t k = 0; k < specs.size(); ++k) {
             while (produced < frags.size() && frags[produced].rec == specs[k].id) {
-                emit_frag(out, frags[produced].rec, frags[produced].seq,
-                          payload_for(seed, frags[produced].rec, frags[produced].seq,
-                                      static_cast<uint32_t>(frags[produced].len)));
+                emit_generated_frag(out, seed, frags[produced].rec, frags[produced].seq,
+                                    frags[produced].len);
                 ++produced;
             }
             if (!is_open(specs[k].id)) {
@@ -361,9 +440,8 @@ int cmd_make(int argc, char** argv) {
                 if (queue[k].empty()) continue;
                 size_t f = queue[k].front();
                 queue[k].erase(queue[k].begin());
-                emit_frag(out, frags[f].rec, frags[f].seq,
-                          payload_for(seed, frags[f].rec, frags[f].seq,
-                                      static_cast<uint32_t>(frags[f].len)));
+                emit_generated_frag(out, seed, frags[f].rec, frags[f].seq,
+                                    frags[f].len);
                 more = true;
                 if (queue[k].empty() && !is_open(specs[k].id)) {
                     uint32_t crc;
@@ -405,30 +483,51 @@ int cmd_frag(int argc, char** argv) {
         std::fprintf(stderr, "gwgen frag: --id required\n");
         return 2;
     }
-    std::vector<uint8_t> payload;
+
     if (!fill.empty()) {
+        std::vector<uint8_t> payload;
+        payload.reserve(fill.size() / 2);
         for (size_t i = 0; i + 1 < fill.size(); i += 2)
-            payload.push_back(static_cast<uint8_t>(std::strtoul(fill.substr(i, 2).c_str(), nullptr, 16)));
-    } else {
-        payload = payload_for(seed, rec, seq, static_cast<uint32_t>(len));
+            payload.push_back(static_cast<uint8_t>(
+                std::strtoul(fill.substr(i, 2).c_str(), nullptr, 16)));
+        if (payload.size() != len) {
+            std::fprintf(stderr, "gwgen frag: --fill is %zu bytes, --len is %llu\n",
+                         payload.size(), static_cast<unsigned long long>(len));
+            return 2;
+        }
+        if (payload.size() > kMaxFramePayload) {
+            std::fprintf(stderr, "gwgen frag: payload exceeds the %u MiB frame limit\n",
+                         static_cast<unsigned>(kMaxFramePayload >> 20));
+            return 2;
+        }
+        Out out;
+        out.path = outpath;
+        out.open();
+        emit_frag_payload(out, rec, seq, payload, crc, pad);
+        out.close();
+        return 0;
     }
-    if (!fill.empty() && payload.size() != len) {
-        std::fprintf(stderr, "gwgen frag: --fill is %zu bytes, --len is %llu\n", payload.size(),
-                     static_cast<unsigned long long>(len));
+
+    // Synthetic deterministic payload.  It is generated and written in chunks
+    // (with the payload CRC computed in a first pass), so a --len 96M fragment
+    // aimed at a pipe peaks at a few MiB of RSS instead of buffering the whole
+    // frame twice.
+    if (len > kMaxFramePayload) {
+        std::fprintf(stderr,
+                     "gwgen frag: --len %llu exceeds the %u MiB fragment payload limit\n",
+                     static_cast<unsigned long long>(len),
+                     static_cast<unsigned>(kMaxFramePayload >> 20));
+        return 2;
+    }
+    if (seq > kMaxRecordLen || len > kMaxRecordLen || seq > kMaxRecordLen - len) {
+        std::fprintf(stderr, "gwgen frag: --seq/--len past the %llu byte record ceiling\n",
+                     static_cast<unsigned long long>(kMaxRecordLen));
         return 2;
     }
     Out out;
     out.path = outpath;
     out.open();
-    std::vector<uint8_t> b;
-    uint32_t crcv = crc < 0 ? crc32_ieee(payload.data(), payload.size())
-                            : static_cast<uint32_t>(crc);
-    emit_header(b, kTypeFrag, rec, seq, static_cast<uint32_t>(payload.size()), crcv);
-    b.insert(b.end(), payload.begin(), payload.end());
-    size_t realpad = pad < 0 ? frame_pad(static_cast<uint32_t>(payload.size()))
-                             : static_cast<size_t>(pad);
-    b.insert(b.end(), realpad, 0);
-    out.write_bytes(b);
+    emit_generated_frag(out, seed, rec, seq, len, crc, pad);
     out.close();
     return 0;
 }

@@ -7,11 +7,16 @@
 // gateway's CRC-32 and SHA-256.  Records that fail are reported by id only;
 // no bytes of a failed record ever appear in the public result directory.
 //
-// Memory: one bounded input window (8 MiB + 64 KiB), a 1 MiB hashing buffer,
-// 288 KiB of coverage/compare buffers, and O(1) bookkeeping per open record.
-// Exact per-byte coverage is kept in a bitmap file in the staging area, never
-// in RAM, so the resident set does not grow with record size or fragment
-// count.  Measured peak (VmHWM): ~6 MiB; ceiling for this task is 64 MiB.
+// Memory: one bounded scan/read-ahead window (1 MiB + 64 KiB, only ever a
+// small slice of a frame resident), a 1 MiB hashing buffer, 256 KiB of
+// coverage/compare buffers, and O(1) bookkeeping per open record.  Frame
+// payloads larger than the window (up to the 96 MiB fragment ceiling) are
+// pulled and merged in 256 KiB chunks with a streaming CRC, so a 96 MiB
+// single-fragment retransmission never lands whole in RAM.  Exact per-byte
+// coverage is kept in a bitmap file in the staging area, never in RAM, so the
+// resident set does not grow with record size, fragment size, or fragment
+// count.  Measured peak (VmHWM): well under 16 MiB; ceiling for this task is
+// 64 MiB.
 //
 // Result layout (see README.md):
 //   OUT/rec-<id:016x>.bin   one file per delivered record, original bytes
@@ -44,9 +49,12 @@ using namespace gw;
 
 namespace {
 
-// Memory budget: the resident ceiling is 64 MiB.  Buffers total ~9.4 MiB;
-// everything else (record content, coverage) lives on disk.
-constexpr size_t kInputCap = kMaxFramePayload + 64 * 1024;  // 8 MiB + 64 KiB
+// Memory budget: the resident ceiling is 64 MiB.  All hot buffers together
+// are a little over 2 MiB; everything else (record content, coverage) lives
+// on disk.  The window only has to hold the largest frame handled by the
+// contiguous path (fragments up to 1 MiB in the acceptance suite); bigger
+// frames take the chunked streaming path below.
+constexpr size_t kWindowCap = (1u << 20) + 64 * 1024;  // ~1.06 MiB
 constexpr size_t kHashChunk = 1u << 20;
 constexpr size_t kFragChunk = 256 * 1024;   // payload bytes per coverage chunk
 constexpr size_t kCovChunk = kFragChunk / 8 + 1;
@@ -113,7 +121,7 @@ struct Rec {
 // ---------------------------------------------------------------------------
 class ByteSource {
 public:
-    explicit ByteSource(int fd) : fd_(fd), cap_(kInputCap) {
+    explicit ByteSource(int fd) : fd_(fd), cap_(kWindowCap) {
         buf_ = static_cast<uint8_t*>(std::malloc(cap_));
         if (!buf_) {
             std::fprintf(stderr, "gwread: out of memory for input window\n");
@@ -121,6 +129,22 @@ public:
         }
     }
     ~ByteSource() { std::free(buf_); }
+
+    size_t capacity() const { return cap_; }
+
+    // Discard exactly `n` logical bytes (frame/padding skip on a path whose
+    // boundary is known from a verified header), pulling through the window
+    // in cap-sized pieces.  Stops early at EOF or a read error; callers keep
+    // using peek() afterwards to observe the stream state.
+    void skip(size_t n) {
+        while (n > 0) {
+            size_t k = std::min(n, cap_);
+            const uint8_t* q = nullptr;
+            if (!peek(k, &q)) return;
+            advance(k);
+            n -= k;
+        }
+    }
 
     // Pointer to `need` bytes starting at the current position.  Returns
     // false on clean end-of-input (fewer bytes remain) or on a read error
@@ -373,6 +397,9 @@ struct Mgr {
     std::vector<uint8_t> cmp;         // up to kFragChunk bytes of staged data
     bool io_error = false;
 
+    // Outcome of processing a frame that does not fit the contiguous window.
+    enum class LargeStep { Continue, Fatal };
+
     explicit Mgr(Ctx& ctx) : c(ctx), covbuf(kCovChunk + 2), cmp(kFragChunk) {}
 
     Rec& get(uint64_t id) {
@@ -560,6 +587,104 @@ struct Mgr {
             return;
         }
         report_failure(c, r, "aborted");
+    }
+
+    // Streaming path for a frame whose complete 40+payload span is larger
+    // than the bounded window (a single FRAG up to the 96 MiB ceiling, e.g. a
+    // whole-record retransmission).  The payload is pulled in kFragChunk
+    // pieces straight out of the window: its CRC is accumulated incrementally
+    // and every piece goes through the same exact-overlap merge as the
+    // contiguous path.  Therefore an identical retransmission of an already
+    // fully assembled body is accepted, while a single disagreeing byte on an
+    // already covered span still fails the record as "conflict" -- even when
+    // the body had been collected before this frame arrived.  The source
+    // cursor is always advanced over the whole declared frame (and its pad),
+    // so later records keep being parsed while the input stays open.
+    LargeStep large_frame(ByteSource& src, const Header& h) {
+        const uint64_t len = h.payload_len;
+        const uint64_t end = h.seq + len;
+        if (h.seq > c.opt.max_record || end > c.opt.max_record || end < h.seq) {
+            report_failure(c, get(h.record_id), "offset_out_of_range");
+            c.stats.frames_damaged++;
+            // The header CRC covers payload_len, so the frame boundary is
+            // trustworthy even though the payload is huge.
+            src.skip(40 + static_cast<size_t>(len) + frame_pad(h.payload_len));
+            return LargeStep::Continue;
+        }
+
+        Rec& r = get(h.record_id);
+        const bool terminal = r.failed || r.published;
+        bool merge = !terminal && h.type == kTypeFrag && len != 0;
+        if (h.type == kTypeFrag) {
+            if (terminal) {
+                c.stats.frames_ignored++;
+            } else if (len != 0 && end > r.max_end) {
+                r.max_end = end;
+            }
+        }
+
+        Crc32Stream payload_crc;
+        uint64_t cur = h.seq;
+        uint64_t left = len;
+        bool first = true;
+        while (left > 0) {
+            size_t n = static_cast<size_t>(std::min<uint64_t>(left, kFragChunk));
+            // The first pull also covers the 40 header bytes still at the
+            // cursor; later pulls start directly at the payload.
+            size_t ask = (first ? static_cast<size_t>(40) : 0) + n;
+            const uint8_t* q = nullptr;
+            if (!src.peek(ask, &q)) {
+                if (src.err()) return LargeStep::Fatal;
+                // Fewer bytes remain than the header declared: the payload is
+                // truncated.  Report the record and resynchronise one byte
+                // later so any bytes of later frames still in the window are
+                // found (same recovery rule as the contiguous path).
+                if (!r.failed && !r.published) report_failure(c, r, "damaged_fragment");
+                c.stats.frames_damaged++;
+                src.advance(1);
+                return LargeStep::Continue;
+            }
+            const uint8_t* chunk = q + (first ? 40 : 0);
+            payload_crc.update(chunk, n);
+            if (merge) {
+                bool conflict = false;
+                if (!frag_write(r, cur, chunk, n, &conflict)) {
+                    if (conflict) {
+                        merge = false;  // record is failed; drain the frame only
+                        report_failure(c, r, "conflict");
+                    } else {
+                        std::fprintf(stderr, "gwread: staging I/O failed: %s\n",
+                                     std::strerror(errno));
+                        return LargeStep::Fatal;
+                    }
+                }
+            }
+            src.advance(ask);
+            first = false;
+            cur += n;
+            left -= n;
+        }
+
+        const size_t pad = frame_pad(h.payload_len);
+        if (payload_crc.final() != h.payload_crc) {
+            c.stats.frames_damaged++;
+            if (!r.failed && !r.published) report_failure(c, r, "damaged_fragment");
+            if (pad != 0) {
+                const uint8_t* q = nullptr;
+                if (src.peek(pad, &q)) src.advance(pad);
+            }
+            return LargeStep::Continue;
+        }
+        c.stats.frames_ok++;
+        if (h.type == kTypeAbort) {
+            abort_marker(h);  // END is fixed-size and never reaches this path
+        }
+        // FRAG payloads were merged above (or ignored for a terminal record).
+        if (pad != 0) {
+            const uint8_t* q = nullptr;
+            if (src.peek(pad, &q)) src.advance(pad);
+        }
+        return LargeStep::Continue;
     }
 
     // Header bytes that fail full validation but carry a trustworthy checksum
@@ -819,6 +944,7 @@ int main(int argc, char** argv) {
                 if (src.err()) {
                     std::fprintf(stderr, "gwread: input read error: %s\n", std::strerror(errno));
                     cleanup(c);
+                    if (in_fd != 0) ::close(in_fd);
                     return 2;
                 }
                 break;
@@ -838,10 +964,24 @@ int main(int argc, char** argv) {
                 continue;
             }
             size_t frame_need = 40 + static_cast<size_t>(h.payload_len);
+            if (frame_need > src.capacity()) {
+                // Oversized frame (a 96 MiB single-fragment retransmission):
+                // stream the payload in bounded chunks instead of mapping the
+                // whole frame into the window.
+                Mgr::LargeStep step = mgr.large_frame(src, h);
+                if (step == Mgr::LargeStep::Fatal) {
+                    std::fprintf(stderr, "gwread: fatal frame processing error\n");
+                    cleanup(c);
+                    if (in_fd != 0) ::close(in_fd);
+                    return 2;
+                }
+                continue;
+            }
             if (!src.peek(frame_need, &p)) {
                 if (src.err()) {
                     std::fprintf(stderr, "gwread: input read error: %s\n", std::strerror(errno));
                     cleanup(c);
+                    if (in_fd != 0) ::close(in_fd);
                     return 2;
                 }
                 // Fewer bytes remain than this header claims: the payload is

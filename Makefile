@@ -1,9 +1,10 @@
 # Plain-make build (no cmake required).
 #
 #   make            build/gwread and build/gwgen
-#   make test       run the acceptance experiments (22 cases)
+#   make test       run the acceptance experiments (25 cases)
 #   make san        same suite under ASan/UBSan with 200 mutated streams
 #   make bench      requirement scenario (96 MiB x 2) through stdin
+#   make bench-big  one 96 MiB single FRAG to a pipe; RSS of both binaries
 #   make example    build the result-consumer example
 #   make clean
 
@@ -37,10 +38,13 @@ san: $(BIN)/gwread_san
 bench: all
 	bash scripts/bench_streaming.sh $(BIN)/gwread $(BIN)/gwgen
 
+bench-big: all
+	bash scripts/bench_big_fragment.sh $(BIN)/gwread $(BIN)/gwgen
+
 example: | $(BIN)
 	$(CXX) -std=c++17 -O2 -o $(BIN)/read_results examples/read_results.cpp -lcrypto
 
 clean:
 	rm -rf $(BIN)
 
-.PHONY: all test san bench example clean
+.PHONY: all test san bench bench-big example clean

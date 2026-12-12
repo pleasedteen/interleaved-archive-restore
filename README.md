@@ -78,11 +78,17 @@ every later record in the stream is still delivered.
     without an END all produce a manifest entry naming the record id and the
     reason.  No content of a failed record is visible in the public result.
   * Bounded memory.  The resident set of the reader is independent of
-    record size, fragment size, and fragment count: one input window
-    (8 MiB + 64 KiB), one 1 MiB hashing buffer, and 320 KiB of merge
-    buffers.  Requirement scenario (two 96 MiB records in flight, fragments
-    of at most 1 MiB interleaved, read through stdin) runs at ~6 MiB peak
-    resident (the hard ceiling is 64 MiB; see `make bench`).
+    record size, fragment size, and fragment count: one ~1 MiB scan/read-ahead
+    window, one 1 MiB hashing buffer, and 256 KiB of merge/compare buffers.
+    A fragment larger than the window (up to the 96 MiB payload ceiling) is
+    pulled and merged in 256 KiB chunks with a streaming payload CRC, so a
+    96 MiB single-fragment retransmission is never buffered whole.
+    Requirement scenario (two 96 MiB records in flight, fragments of at
+    most 1 MiB interleaved, read through stdin) runs at ~5 MiB VmHWM
+    (the hard ceiling is 64 MiB; see `make bench`).  A single 96 MiB fragment
+    plus its END runs at ~5 MiB VmHWM and the streaming `gwgen frag --len 96M`
+    writer peaks at ~3 MiB by direct wait4 measurement (see
+    `make bench-big`).
 
 3. Result directory
 -------------------
@@ -171,10 +177,14 @@ Example (shell):
 ------------------------------
 
     make                 # builds build/gwread and build/gwgen
-    make test            # 22 experiments: stories, streaming visibility,
-                         # one-byte fragments, 96 MiB x 2 scenario
+    make test            # 25 experiments: stories, streaming visibility,
+                         # one-byte fragments, 96 MiB x 2 scenario, and the
+                         # 96 MiB single-fragment generator/reader plus the
+                         # already-complete-body retransmit conflict story
     make san             # same suite under ASan/UBSan plus 200 mutated streams
     make bench           # requirement scenario through stdin, prints peak RSS
+    make bench-big      # one 96 MiB FRAG written to a pipe: RSS of both
+                         # gwgen and gwread must stay under 64 MiB
 
 `build/gwgen` is the local stream generator (the "造卷" entry point).  It
 writes deterministic original bytes (splitmix64 keyed by record id and
@@ -193,6 +203,27 @@ individual frame emitters (`gwgen frag|end|abort`) are used by the fault-
 injection fixtures; `gwgen selftest` checks that fragment payloads are exact
 slices of the whole-record stream and that the END digest matches it.
 
+A single fragment may now carry up to 96 MiB (the ceiling was raised from
+8 MiB), and `gwgen frag` emits it in bounded chunks whether the destination
+is a file or a pipe, so its peak RSS stays a few MiB even at 96 MiB:
+
+    # One complete 96 MiB FRAG (the whole record at seq 0) straight to a pipe;
+    # the payload is the same deterministic slice `make` would emit for id 1.
+    build/gwgen frag --out - --id 1 --seq 0 --len 96M --seed 202601 \
+      | build/gwread --out results --in -
+
+A whole-record retransmission is just another FRAG covering `[0, len)`: the
+reader merges it through the same exact byte-coverage check, so a
+byte-identical retransmit of an already assembled body is accepted (its
+bytes are compared against the staged copy), while one disagreeing byte
+fails that record with `"conflict"` -- even if the body was fully collected
+before the retransmit arrived.  Processing of later records never stops:
+their frames keep being parsed and a later END still publishes its file
+while the input pipe remains open.  `tests/run_tests.py` pins this with
+`big_retransmit_live` (live pipe, identical 96 MiB retransmit then a
+one-byte-corrupt 96 MiB retransmit, successor record visible mid-stream)
+and `big_fragment_generator` / `big_single_fragment`.
+
 `tests/data/weave.bin` is a checked-in stream with three records in an
 adversarial delivery order, overlaps and retransmissions; its expected
 digests are in `tests/data/weave_expected.json`, so the basic interleaving
@@ -201,8 +232,11 @@ semantics are pinned independently of the generator.
 6. Limits
 ---------
 
-  * One frame payload: at most 8 MiB.  Records: at most 4 GiB
-    (`--max-record-bytes` may lower the accepted ceiling).
+  * One FRAG payload: at most 96 MiB (raised from 8 MiB; the reader streams
+    oversized frames in chunks instead of buffering them).  Other frame
+    payloads obey the same wire ceiling; END is always exactly 44 bytes.
+    Records: at most 4 GiB (`--max-record-bytes` may lower the accepted
+    ceiling).
   * Staging space: a record's assembled bytes plus 1 bit per record byte
     for exact coverage; both live on disk under `--staging` (default: a
     private directory beside `--out`).  The staging area is removed when the

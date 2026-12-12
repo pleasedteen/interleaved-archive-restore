@@ -42,7 +42,11 @@ namespace gw {
 enum : uint8_t { kMagic0 = 'G', kMagic1 = 'W', kMagic2 = 'R', kMagic3 = '1' };
 enum : uint8_t { kVersion = 1, kHeaderLen = 40 };
 enum : uint8_t { kTypeFrag = 1, kTypeEnd = 2, kTypeAbort = 3 };
-enum : uint32_t { kMaxFramePayload = 8u << 20 };
+// A single FRAG payload may carry a whole-record retransmission: the ceiling
+// was raised from 8 MiB to 96 MiB.  Readers and generators stream such frames
+// in bounded chunks, so neither process buffers the payload and the resident
+// set stays independent of the fragment length.
+enum : uint32_t { kMaxFramePayload = 96u << 20 };
 enum : uint64_t { kMaxRecordLen = 1ull << 32 };  // format ceiling (record id, length)
 enum : size_t { kEndPayloadLen = 44 };
 enum : int { kFramePad = 8 };

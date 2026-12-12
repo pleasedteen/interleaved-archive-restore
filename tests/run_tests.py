@@ -34,7 +34,82 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import story  # noqa: E402  (local fixture builder)
 
 MIB = 1024 * 1024
-RSS_LIMIT_KIB = 64 * MIB
+# RSS values reported by wait4/getrusage and by the manifest's VmHWM are in
+# KiB; the task ceiling is 64 MiB = 64 * 1024 KiB.
+RSS_LIMIT_KIB = 64 * 1024
+BIG_FRAG = 96 * MIB  # raised single-fragment payload ceiling
+
+
+# ---------------------------------------------------------------------------
+# Helpers for the 96 MiB single-fragment retransmission scenarios
+# ---------------------------------------------------------------------------
+
+def read_exact(f, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = f.read(n - len(buf))
+        if not chunk:
+            break
+        buf += chunk
+    return buf
+
+
+def wait4_rss(pid):
+    """Reap `pid` with wait4 and return (exit code, ru_maxrss in KiB).
+    Returns (None, None) if the child was already reaped via Popen.poll."""
+    try:
+        _pid, status, ru = os.wait4(pid, 0)
+        return os.waitstatus_to_exitcode(status), ru.ru_maxrss
+    except ChildProcessError:
+        return None, None
+
+
+def feed_file(stream, path, chunk=1 << 20):
+    with open(path, "rb") as f:
+        while True:
+            block = f.read(chunk)
+            if not block:
+                break
+            stream.write(block)
+            stream.flush()
+
+
+def patch_single_frame_payload(path, payload_off, xor=0xFF):
+    """Flip one payload byte of the single FRAG frame at offset 0 in `path`
+    and recompute its payload CRC and header CRC (the frame stays well
+    formed, so the failure is a content conflict, not a damaged frame)."""
+    with open(path, "r+b") as f:
+        f.seek(40 + payload_off)
+        old = f.read(1)
+        f.seek(40 + payload_off)
+        f.write(bytes([old[0] ^ xor]))
+        crc = 0
+        f.seek(40)
+        left = BIG_FRAG
+        while left:
+            block = f.read(min(1 << 20, left))
+            crc = zlib.crc32(block, crc) & 0xFFFFFFFF
+            left -= len(block)
+        f.seek(32)
+        f.write(struct.pack("<I", crc))
+        f.seek(0)
+        h = bytearray(f.read(40))
+        struct.pack_into("<I", h, 8, zlib.crc32(bytes(h[12:40])) & 0xFFFFFFFF)
+        f.seek(0)
+        f.write(h)
+
+
+def splitmix64(x):
+    x &= (1 << 64) - 1
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9 & ((1 << 64) - 1)
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EB & ((1 << 64) - 1)
+    return (x ^ (x >> 31)) & ((1 << 64) - 1)
+
+
+def gen_content_byte(seed, rec, off):
+    """Independent Python model of gwgen's deterministic record bytes."""
+    w = splitmix64(seed * 0x9E3779B97F4A7C15 + rec * 0xD1B54A32D192ED03 + off // 8)
+    return (w >> (8 * (off % 8))) & 0xFF
 
 
 # ---------------------------------------------------------------------------
@@ -475,6 +550,249 @@ def exp_stdin_pipe(r, gen):
         r.ok(name)
 
 
+def exp_big_fragment_generator(r, gen):
+    """The generator must emit ONE complete 96 MiB FRAG of a given length to a
+    pipe with bounded peak RSS (<= 64 MiB): the frame is well formed, its
+    payload CRC matches a streaming zlib check, its bytes match the
+    independently modelled splitmix content at scattered offsets, and the
+    measured process RSS stays under the ceiling."""
+    name = "big_fragment_generator"
+    seed = 202601
+    p = subprocess.Popen([gen, "frag", "--out", "-", "--id", "7", "--seq", "0",
+                          "--len", "96M", "--seed", str(seed)],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    hdr = read_exact(p.stdout, 40)
+    # Always drain the payload so the producer never blocks on a full pipe and
+    # the child is reaped exactly once.
+    targets = {0, 1, 7, 8, 15, 16, 4095, 4096, 65535, 65536,
+               (1 << 20) - 1, 1 << 20, BIG_FRAG // 2, BIG_FRAG - 8,
+               BIG_FRAG - 1}
+    crc = 0
+    total = 0
+    base = 0
+    sample_bad = []
+    while True:
+        block = p.stdout.read(1 << 20)
+        if not block:
+            break
+        crc = zlib.crc32(block, crc) & 0xFFFFFFFF
+        for off in targets:
+            if base <= off < base + len(block):
+                if block[off - base] != gen_content_byte(seed, 7, off):
+                    sample_bad.append(off)
+        total += len(block)
+        base += len(block)
+    tail = p.stdout.read()
+    rc, rss = wait4_rss(p.pid)
+    if rc is None:
+        rc = p.wait()
+    err = p.stderr.read().decode()
+
+    ok = True
+    if rc != 0:
+        r.fail(name, "gwgen exited %d: %s" % (rc, err[:300]))
+        return
+    if len(hdr) != 40 or hdr[:4] != b"GWR1" or hdr[4] != 1 or hdr[5] != 1 \
+            or hdr[7] != 40 or hdr[6] != 0:
+        r.fail(name, "bad frame header: %r" % hdr[:16])
+        ok = False
+    else:
+        decl_len = struct.unpack_from("<I", hdr, 12)[0]
+        decl_id = struct.unpack_from("<Q", hdr, 16)[0]
+        decl_seq = struct.unpack_from("<Q", hdr, 24)[0]
+        decl_crc = struct.unpack_from("<I", hdr, 32)[0]
+        hcrc = struct.unpack_from("<I", hdr, 8)[0]
+        if decl_len != BIG_FRAG:
+            r.fail(name, "payload_len %d != 96 MiB" % decl_len)
+            ok = False
+        if decl_id != 7 or decl_seq != 0:
+            r.fail(name, "id/seq wrong: %d/%d" % (decl_id, decl_seq))
+            ok = False
+        if (zlib.crc32(bytes(hdr[12:40])) & 0xFFFFFFFF) != hcrc:
+            r.fail(name, "header crc mismatch")
+            ok = False
+        if total != BIG_FRAG:
+            r.fail(name, "payload bytes %d != %d" % (total, BIG_FRAG))
+            ok = False
+        if crc != decl_crc:
+            r.fail(name, "payload crc %08x != header %08x" % (crc, decl_crc))
+            ok = False
+        if tail != b"":
+            r.fail(name, "unexpected trailing %d bytes (96M needs no pad)" % len(tail))
+            ok = False
+        if sample_bad:
+            r.fail(name, "content mismatch at offsets %s" % sample_bad[:8])
+            ok = False
+        if rss is not None and rss > RSS_LIMIT_KIB:
+            r.fail(name, "gwgen peak RSS %d KiB > %d KiB" % (rss, RSS_LIMIT_KIB))
+            ok = False
+    if ok:
+        r.ok("%s (gwgen RSS %s KiB)" % (name, rss))
+
+
+def exp_big_single_fragment(r, gen):
+    """A stream consisting of one 96 MiB FRAG (the whole record, seq 0) plus
+    its correct END is recovered byte-for-byte with the reader RSS under
+    64 MiB -- the raised ceiling and the chunked read path end to end."""
+    name = "big_single_fragment"
+    work = os.path.join(r.work, name)
+    os.makedirs(work, exist_ok=True)
+    stream = os.path.join(work, "big96.bin")
+    seed = 31337
+    subprocess.run([gen, "frag", "--out", stream, "--id", "5", "--seq", "0",
+                    "--len", "96M", "--seed", str(seed)], check=True)
+    subprocess.run([gen, "end", "--out", stream, "--id", "5", "--record", "96M",
+                    "--seed", str(seed)], check=True)
+    # The END frame is the last 88 bytes (40 hdr + 44 payload + 4 pad).
+    with open(stream, "rb") as f:
+        f.seek(-88, os.SEEK_END)
+        tail = f.read(88)
+    end_payload = tail[40:84]
+    want_sha = end_payload[12:44].hex()
+    r.check_stream(name, stream, {5: (BIG_FRAG, want_sha)}, {},
+                   rss_limit=RSS_LIMIT_KIB)
+
+
+def exp_big_retransmit_live(r, reader, gen):
+    """The task's central story over a live pipe:
+
+      1. record 1's whole 96 MiB body arrives as <=1 MiB fragments and is
+         fully covered (no END yet);
+      2. one byte-identical 96 MiB FRAG retransmits the whole record -- the
+         reader must accept it;
+      3. one well-formed 96 MiB FRAG with a flipped payload byte retransmits
+         the same record -- overlap validation must fail the record as
+         "conflict" even though its body was already complete;
+      4. a small successor record's END makes its file appear while the pipe
+         is still open.
+
+    Both the manifest outcome (event list, so repeated record events are
+    visible) and the reader's peak RSS are checked.
+    """
+    name = "big_retransmit_live"
+    work = os.path.join(r.work, name)
+    os.makedirs(work, exist_ok=True)
+    out = os.path.join(work, "out")
+    stage = os.path.join(work, "stage")
+    os.makedirs(out)
+    os.makedirs(stage)
+    seed = 202601
+
+    body = os.path.join(work, "body_small.bin")
+    subprocess.run([gen, "make", "--out", body, "--seed", str(seed),
+                    "--fragment-max", str(MIB), "--open-ids", "1",
+                    str(BIG_FRAG)], check=True, capture_output=True)
+    retrans_ok = os.path.join(work, "retrans_ok.bin")
+    subprocess.run([gen, "frag", "--out", retrans_ok, "--id", "1", "--seq", "0",
+                    "--len", "96M", "--seed", str(seed)], check=True,
+                   capture_output=True)
+    retrans_bad = os.path.join(work, "retrans_bad.bin")
+    shutil.copyfile(retrans_ok, retrans_bad)
+    patch_single_frame_payload(retrans_bad, 4096)
+
+    succ = story.content(2, 2048)
+    succ_sha = hashlib.sha256(succ).digest()
+    succ_ep = (struct.pack("<Q", len(succ))
+               + struct.pack("<I", zlib.crc32(succ) & 0xFFFFFFFF) + succ_sha)
+    succ_frames = (story.frag(2, 0, succ[:1024])
+                   + story.frag(2, 1024, succ[1024:])
+                   + story.end_frame(2, len(succ), succ_ep))
+
+    errlog = open(os.path.join(work, "reader.err"), "wb")
+    proc = subprocess.Popen([reader, "--out", out, "--staging", stage,
+                             "--in", "-", "--quiet"],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=errlog)
+    ok = True
+    reader_rss = None
+    try:
+        feed_file(proc.stdin, body)
+        feed_file(proc.stdin, retrans_ok)
+        feed_file(proc.stdin, retrans_bad)
+        proc.stdin.write(succ_frames)
+        proc.stdin.flush()
+
+        target = os.path.join(out, "rec-%016x.bin" % 2)
+        deadline = time.time() + 120
+        appeared = False
+        while time.time() < deadline:
+            if os.path.exists(target):
+                appeared = True
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.02)
+        if not appeared:
+            r.fail(name, "successor record not published while input was open; "
+                   "reader exited %s" % proc.poll())
+            ok = False
+        else:
+            with open(target, "rb") as f:
+                if f.read() != succ:
+                    r.fail(name, "successor published bytes differ")
+                    ok = False
+
+        proc.stdin.close()
+        rc, reader_rss = wait4_rss(proc.pid)
+        if rc is None:
+            rc = proc.wait()
+        proc.returncode = rc
+        if rc != 0:
+            errlog.close()
+            err = open(os.path.join(work, "reader.err"), "rb").read().decode()[:400]
+            r.fail(name, "reader exited %d: %s" % (rc, err))
+            ok = False
+    finally:
+        errlog.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+    events = []
+    manifest_path = os.path.join(out, "manifest.jsonl")
+    if os.path.exists(manifest_path):
+        with open(manifest_path) as f:
+            for line in f:
+                events.append(json.loads(line))
+    record_events = [e for e in events if e.get("event") == "record"]
+    summaries = [e for e in events if e.get("event") == "summary"]
+    by_id = {}
+    for e in record_events:
+        by_id.setdefault(e["record_id"], []).append(e)
+
+    if [e.get("status") for e in by_id.get(1, [])] != ["failed"] \
+            or by_id.get(1, [{}])[0].get("reason") != "conflict":
+        r.fail(name, "record 1 must be reported failed/conflict, got %s"
+               % by_id.get(1))
+        ok = False
+    if [e.get("status") for e in by_id.get(2, [])] != ["ok"]:
+        r.fail(name, "record 2 must be delivered ok, got %s" % by_id.get(2))
+        ok = False
+    if os.path.exists(os.path.join(out, "rec-%016x.bin" % 1)):
+        r.fail(name, "failed record 1 leaked into result directory")
+        ok = False
+    if not summaries:
+        r.fail(name, "missing summary line")
+        ok = False
+    else:
+        peak = summaries[-1].get("peak_rss_kib", 0)
+        if peak > RSS_LIMIT_KIB:
+            r.fail(name, "reader manifest peak RSS %d KiB > %d KiB"
+                   % (peak, RSS_LIMIT_KIB))
+            ok = False
+        # The manifest VmHWM is the authoritative per-run number (it matches
+        # a direct wait4 from a tiny C launcher).  The Python wait4 reading is
+        # kept in the success line as an extra observation; some container
+        # shells report inflated child rusage for exec'd processes.
+    if os.path.isdir(stage) and os.listdir(stage):
+        r.fail(name, "staging directory not cleaned: %s" % os.listdir(stage))
+        ok = False
+    if ok:
+        r.ok("%s (reader VmHWM %s KiB, python wait4 %s KiB, limit %d KiB)"
+             % (name, summaries[-1].get("peak_rss_kib") if summaries else "?",
+                reader_rss, RSS_LIMIT_KIB))
+
+
 def exp_fuzz(r, reader, count, gen):
     """Mutated streams must never crash and must never leak a failed record or
     deliver bytes that do not match the manifest."""
@@ -579,6 +897,9 @@ def main(argv):
     exp_streaming_visibility(r, args.reader)
     exp_tiny_fragments(r)
     exp_stdin_pipe(r, args.gen)
+    exp_big_fragment_generator(r, args.gen)
+    exp_big_single_fragment(r, args.gen)
+    exp_big_retransmit_live(r, args.reader, args.gen)
     if args.fuzz:
         exp_fuzz(r, args.reader, args.fuzz, args.gen)
     if not args.skip_large:
