@@ -41,10 +41,10 @@ RSS_LIMIT_KIB = 64 * MIB
 # Independent model of the wire format
 # ---------------------------------------------------------------------------
 
-def build_frame(typ, rec, seq, payload, payload_crc=None):
+def build_frame(typ, rec, seq, payload, payload_crc=None, version=1, retr_id=0):
     h = bytearray(40)
-    h[0:4] = b"GWR1"
-    h[4] = 1
+    h[0:4] = b"GWR2" if version == 2 else b"GWR1"
+    h[4] = version
     h[5] = typ
     h[7] = 40
     struct.pack_into("<I", h, 12, len(payload))
@@ -52,9 +52,28 @@ def build_frame(typ, rec, seq, payload, payload_crc=None):
     struct.pack_into("<Q", h, 24, seq)
     struct.pack_into("<I", h, 32, zlib.crc32(payload) & 0xFFFFFFFF
                      if payload_crc is None else payload_crc)
+    struct.pack_into("<I", h, 36, retr_id)
     struct.pack_into("<I", h, 8, zlib.crc32(bytes(h[12:40])) & 0xFFFFFFFF)
     pad = (8 - len(payload) % 8) % 8
     return bytes(h) + payload + b"\0" * pad
+
+
+def v2_retr(rec, retr_id, seq, data):
+    return build_frame(4, rec, seq, data, version=2, retr_id=retr_id)
+
+
+def v2_retrend(rec, retr_id, status, seq=0):
+    payload = struct.pack("<IIQ", retr_id, status, seq)
+    return build_frame(5, rec, seq, payload, version=2, retr_id=retr_id)
+
+
+def v2_frag(rec, seq, data):
+    return build_frame(1, rec, seq, data, version=2)
+
+
+def v2_end(rec, data):
+    ep, _sha, _crc = end_payload(len(data), data)
+    return build_frame(2, rec, len(data), ep, version=2)
 
 
 def end_payload(length, data, sha=None, crc=None):
@@ -549,7 +568,356 @@ def exp_fuzz(r, reader, count, gen):
         r.ok("%s (%d mutated streams)" % (name, count))
 
 
+def exp_v2_fuzz(r, reader, count, gen):
+    """Mutated GWR2 streams, including frames whose bodies contain valid
+    GWR2 headers, must never crash, never leak a failed record, and never
+    interpret bytes inside a payload as framing."""
+    name = "v2_fuzz"
+    src = os.path.join(r.work, "v2_fuzz_src.bin")
+    subprocess.run([gen, "make", "--out", src, "--seed", "88", "--version", "2",
+                    "--interleave", "--fragment-max", "512",
+                    "5000", "4000", "6000"], check=True)
+    base = bytearray(open(src, "rb").read())
+    # Sprinkle valid GWR2 header magics into payload regions so a scanning
+    # reader would misparse them; the length-framed reader must not.
+    rng = random.Random(99)
+    for _ in range(20):
+        i = rng.randrange(40, len(base) - 80)
+        base[i:i + 4] = b"GWR2"
+    out = os.path.join(r.work, "out_" + name)
+    stage = os.path.join(r.work, "stage_" + name)
+    ok = True
+    for k in range(count):
+        b = bytearray(base)
+        mode = k % 4
+        if mode == 0:
+            for _ in range(rng.randint(1, 40)):
+                b[rng.randrange(len(b))] = rng.randrange(256)
+        elif mode == 1:
+            b = b[:rng.randrange(len(b))]
+        elif mode == 2:
+            i = rng.randrange(len(b))
+            b[i:i] = bytes(rng.randrange(256) for _ in range(rng.randint(1, 200)))
+        else:
+            i, j = sorted((rng.randrange(len(b)), rng.randrange(len(b))))
+            b[i:j] = b""
+        shutil.rmtree(out, ignore_errors=True)
+        shutil.rmtree(stage, ignore_errors=True)
+        os.makedirs(out)
+        os.makedirs(stage)
+        path = os.path.join(r.work, "v2_fuzz.bin")
+        open(path, "wb").write(b)
+        p = subprocess.run([reader, "--out", out, "--in", path,
+                            "--staging", stage, "--quiet"],
+                           capture_output=True, timeout=120)
+        if p.returncode != 0:
+            r.fail(name, "case %d: exit %d: %s"
+                   % (k, p.returncode, p.stderr.decode()[:300]))
+            ok = False
+            continue
+        manifest = {}
+        with open(os.path.join(out, "manifest.jsonl")) as f:
+            for line in f:
+                e = json.loads(line)
+                if e.get("event") == "record":
+                    manifest[e["record_id"]] = e
+        for rid, e in manifest.items():
+            token = "%016x" % rid
+            if e["status"] == "ok":
+                data = open(os.path.join(out, e["file"]), "rb").read()
+                if hashlib.sha256(data).hexdigest() != e["sha256"] \
+                        or len(data) != e["bytes"]:
+                    r.fail(name, "case %d: delivered bytes mismatch record %d"
+                           % (k, rid))
+                    ok = False
+            else:
+                for fname in os.listdir(out):
+                    if token in fname:
+                        r.fail(name, "case %d: failed record %d leaked as %s"
+                               % (k, rid, fname))
+                        ok = False
+    if os.path.isdir(stage) and os.listdir(stage):
+        r.fail(name, "staging not cleaned")
+        ok = False
+    if ok:
+        r.ok("%s (%d mutated streams)" % (name, count))
+
+
 # ---------------------------------------------------------------------------
+# Version 2 (GWR2) experiments: numbered retransmissions
+# ---------------------------------------------------------------------------
+
+def exp_v2_basic(r):
+    """A v2 stream with FRAG/END frames delivers exactly like v1."""
+    rec = 100
+    data = synth(rec, 1200)
+    parts = [v2_frag(rec, 0, data[:500]), v2_frag(rec, 500, data[500:]),
+             v2_end(rec, data)]
+    path = os.path.join(r.work, "v2_basic.bin")
+    story.write_stream(path, parts)
+    r.check_stream("v2_basic", path,
+                   {rec: (len(data), hashlib.sha256(data).hexdigest())}, {})
+
+
+def exp_v2_retr_complete(r):
+    """A complete numbered retransmission merges like ordinary fragments."""
+    rec = 101
+    data = synth(rec, 600)
+    parts = [v2_frag(rec, 0, data[:200]),
+             v2_retr(rec, 1, 100, data[100:400]),      # identical overlap
+             v2_retr(rec, 1, 400, data[400:]),
+             v2_retrend(rec, 1, 0, 600),
+             v2_end(rec, data)]
+    path = os.path.join(r.work, "v2_retr_ok.bin")
+    story.write_stream(path, parts)
+    r.check_stream("v2_retr_complete", path,
+                   {rec: (len(data), hashlib.sha256(data).hexdigest())}, {})
+
+
+def exp_v2_retr_abort_isolated(r):
+    """An aborted retransmission fails only its own record; the next record
+    in the stream is still delivered."""
+    bad, good = 102, 103
+    dbad = synth(bad, 400)
+    dgood = synth(good, 250)
+    parts = [v2_frag(bad, 0, dbad[:100]),
+             v2_retr(bad, 5, 100, dbad[100:300]),
+             v2_retrend(bad, 5, 1, 300),              # status 1 = aborted
+             v2_frag(good, 0, dgood),
+             v2_end(good, dgood)]
+    path = os.path.join(r.work, "v2_retr_abort.bin")
+    story.write_stream(path, parts)
+    r.check_stream("v2_retr_abort_isolated", path,
+                   {good: (len(dgood), hashlib.sha256(dgood).hexdigest())},
+                   {bad: "retransmit_truncated"})
+
+
+def exp_v2_opaque_payload(r):
+    """A complete encoding of another record embedded inside a frame body
+    must be treated as opaque bytes, never parsed as frames."""
+    host, embedded = 104, 105
+    edata = synth(embedded, 120)
+    embedded_stream = v2_frag(embedded, 0, edata) + v2_end(embedded, edata)
+    hdata = synth(host, 300)
+    body = hdata[:120] + embedded_stream + hdata[120:]
+    parts = [v2_retr(host, 9, 0, body),
+             v2_retrend(host, 9, 1, len(body)),       # host fails anyway
+             v2_frag(embedded, 0, edata),
+             v2_end(embedded, edata)]
+    path = os.path.join(r.work, "v2_opaque.bin")
+    story.write_stream(path, parts)
+    r.check_stream("v2_opaque_payload", path,
+                   {embedded: (len(edata), hashlib.sha256(edata).hexdigest())},
+                   {host: "retransmit_truncated"})
+
+
+def exp_v2_damaged_payload_skips(r):
+    """A v2 frame with a bad payload CRC costs its record only; the reader
+    advances by the declared length and never scans the body."""
+    bad, good = 106, 107
+    dbad = synth(bad, 100)
+    dgood = synth(good, 90)
+    bad_frame = build_frame(1, bad, 0, dbad,
+                            payload_crc=(zlib.crc32(dbad) ^ 0xDEADBEEF) & 0xFFFFFFFF,
+                            version=2)
+    parts = [bad_frame, v2_frag(good, 0, dgood), v2_end(good, dgood)]
+    path = os.path.join(r.work, "v2_bad_payload.bin")
+    story.write_stream(path, parts)
+    r.check_stream("v2_damaged_payload", path,
+                   {good: (len(dgood), hashlib.sha256(dgood).hexdigest())},
+                   {bad: "damaged_fragment"})
+
+
+def exp_v2_interleave_guard(r):
+    """A plain FRAG for a record with an open retransmission fails that
+    record only; a neighbour still completes."""
+    bad, good = 108, 109
+    dbad, dgood = synth(bad, 80), synth(good, 60)
+    parts = [v2_retr(bad, 3, 0, dbad[:40]),
+             v2_frag(bad, 40, dbad[40:]),
+             v2_retrend(bad, 3, 0, 80),
+             v2_end(bad, dbad),
+             v2_frag(good, 0, dgood), v2_end(good, dgood)]
+    path = os.path.join(r.work, "v2_guard.bin")
+    story.write_stream(path, parts)
+    r.check_stream("v2_interleave_guard", path,
+                   {good: (len(dgood), hashlib.sha256(dgood).hexdigest())},
+                   {bad: "retransmit_interleaved"})
+
+
+def exp_v2_live_pipe(r, reader):
+    """The headline bug: an aborted numbered retransmission followed by a
+    complete small record must make the small record readable while the input
+    pipe is still open, without waiting for it to close."""
+    name = "v2_live_pipe"
+    out = os.path.join(r.work, "out_" + name)
+    stage = os.path.join(r.work, "stage_" + name)
+    shutil.rmtree(out, ignore_errors=True)
+    shutil.rmtree(stage, ignore_errors=True)
+    os.makedirs(out)
+    os.makedirs(stage)
+    big, small = 110, 111
+    bigd = synth(big, 4096)
+    smalld = synth(small, 256)
+    proc = subprocess.Popen([reader, "--out", out, "--staging", stage,
+                             "--in", "-", "--quiet"],
+                            stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        # First half of a numbered retransmission, flushed alone; under the
+        # old framing model the reader would now block for the rest.
+        proc.stdin.write(v2_retr(big, 42, 0, bigd[:2048]))
+        proc.stdin.flush()
+        time.sleep(0.2)
+        proc.stdin.write(v2_retrend(big, 42, 1, 2048))   # aborted
+        proc.stdin.write(v2_frag(small, 0, smalld))
+        proc.stdin.write(v2_end(small, smalld))
+        proc.stdin.flush()
+        target = os.path.join(out, "rec-%016x.bin" % small)
+        deadline = time.time() + 10
+        ok = True
+        while time.time() < deadline and not os.path.exists(target):
+            if proc.poll() is not None:
+                break
+            time.sleep(0.02)
+        if not os.path.exists(target):
+            r.fail(name, "small record not published while pipe was open")
+            ok = False
+        elif open(target, "rb").read() != smalld:
+            r.fail(name, "small record bytes differ")
+            ok = False
+        if proc.poll() is None:
+            pass  # pipe still open: exactly the required state
+        else:
+            r.fail(name, "reader exited before pipe closed")
+            ok = False
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=20)
+    manifest = {}
+    with open(os.path.join(out, "manifest.jsonl")) as f:
+        for line in f:
+            e = json.loads(line)
+            if e.get("event") == "record":
+                manifest[e["record_id"]] = e
+    if manifest.get(small, {}).get("status") != "ok":
+        r.fail(name, "small record not ok: %s" % manifest.get(small))
+        ok = False
+    if manifest.get(big, {}).get("reason") != "retransmit_truncated":
+        r.fail(name, "big record reason %s" % manifest.get(big))
+        ok = False
+    if ok:
+        r.ok(name)
+
+
+def exp_v2_no_unsatisfiable_peek(r, reader):
+    """Structural guarantee behind the live-pipe fix: even a maximum-sized
+    (8 MiB) cut retransmission is terminated by its own small RETREND frame,
+    so the reader never holds an unsatisfiable, blocking peek.  A small record
+    sent after the abort, with the pipe still open and a settle delay long
+    enough for the reader to block on read(), must appear immediately."""
+    name = "v2_no_blocking_peek"
+    out = os.path.join(r.work, "out_" + name)
+    shutil.rmtree(out, ignore_errors=True)
+    os.makedirs(out)
+    big, small = 112, 113
+    smalld = synth(small, 128)
+    # One RETR chunk (small, well under the 8 MiB cap) then the abort marker.
+    # A gateway that "lost the second half" of a large retransmit emits exactly
+    # this: received chunks + RETREND(status=abort), never a dangling header.
+    proc = subprocess.Popen([reader, "--out", out, "--in", "-", "--quiet"],
+                            stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    ok = True
+    try:
+        proc.stdin.write(v2_retr(big, 77, 0, synth(big, 65536)))
+        proc.stdin.flush()
+        time.sleep(0.5)  # let the reader settle into a blocking read()
+        proc.stdin.write(v2_retrend(big, 77, 1, 65536))
+        proc.stdin.write(v2_frag(small, 0, smalld))
+        proc.stdin.write(v2_end(small, smalld))
+        proc.stdin.flush()
+        target = os.path.join(out, "rec-%016x.bin" % small)
+        deadline = time.time() + 10
+        while time.time() < deadline and not os.path.exists(target):
+            if proc.poll() is not None:
+                break
+            time.sleep(0.02)
+        if not os.path.exists(target):
+            r.fail(name, "small record blocked until stream close")
+            ok = False
+        elif open(target, "rb").read() != smalld:
+            r.fail(name, "small record bytes differ")
+            ok = False
+        if proc.poll() is None:
+            pass
+        else:
+            r.fail(name, "reader exited early")
+            ok = False
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=20)
+    manifest = {}
+    with open(os.path.join(out, "manifest.jsonl")) as f:
+        for line in f:
+            e = json.loads(line)
+            if e.get("event") == "record":
+                manifest[e["record_id"]] = e
+    if manifest.get(big, {}).get("reason") != "retransmit_truncated":
+        r.fail(name, "big record: %s" % manifest.get(big))
+        ok = False
+    if ok:
+        r.ok(name)
+
+
+def exp_v2_size_parity(r, gen):
+    """A complete v2 volume built from the same fragments as a v1 volume is
+    the same size (the wire layout is unchanged), i.e. well within 1%."""
+    name = "v2_size_parity"
+    v1p = os.path.join(r.work, "parity_v1.bin")
+    v2p = os.path.join(r.work, "parity_v2.bin")
+    args = ["make", "--seed", "555", "--interleave", "--fragment-max", "65536",
+            "300000", "200000", "100000"]
+    subprocess.run([gen] + args + ["--out", v1p, "--version", "1"], check=True)
+    subprocess.run([gen] + args + ["--out", v2p, "--version", "2"], check=True)
+    a, b = os.path.getsize(v1p), os.path.getsize(v2p)
+    if abs(b - a) > a * 0.01:
+        r.fail(name, "v2 volume %d bytes vs v1 %d bytes" % (b, a))
+    else:
+        r.ok("%s (v1=%d v2=%d)" % (name, a, b))
+
+
+def exp_v2_gen_commands(r, gen, reader):
+    """The gwgen retr/retrend emitters produce a stream the reader accepts."""
+    name = "v2_gen_commands"
+    path = os.path.join(r.work, "gen_retr.bin")
+    if os.path.exists(path):
+        os.unlink(path)
+    subprocess.run([gen, "frag", "--out", path, "--id", "120", "--seq", "0",
+                    "--len", "500", "--seed", "1"], check=True)
+    subprocess.run([gen, "retr", "--out", path, "--id", "120", "--retr-id", "8",
+                    "--seq", "0", "--len", "500", "--seed", "1"], check=True)
+    subprocess.run([gen, "retrend", "--out", path, "--id", "120",
+                    "--retr-id", "8"], check=True)
+    subprocess.run([gen, "end", "--out", path, "--id", "120", "--record", "500",
+                    "--seed", "1"], check=True)
+    # The generator's synthetic bytes differ from the story model, so verify
+    # the delivered file against the manifest's own digest.
+    p, out, manifest, summary, elapsed = r.run_stream(name, path)
+    m = manifest.get(120)
+    ok = True
+    if p.returncode != 0 or not m or m["status"] != "ok":
+        r.fail(name, "record 120 not delivered: %s" % m)
+        ok = False
+    else:
+        data = open(os.path.join(out, m["file"]), "rb").read()
+        if hashlib.sha256(data).hexdigest() != m["sha256"] or len(data) != 500:
+            r.fail(name, "delivered bytes do not match manifest")
+            ok = False
+    if ok:
+        r.ok(name)
+
+
+# ---------------------------------------------------------------------------
+
 
 def main(argv):
     ap = argparse.ArgumentParser(description=__doc__)
@@ -579,8 +947,19 @@ def main(argv):
     exp_streaming_visibility(r, args.reader)
     exp_tiny_fragments(r)
     exp_stdin_pipe(r, args.gen)
+    exp_v2_basic(r)
+    exp_v2_retr_complete(r)
+    exp_v2_retr_abort_isolated(r)
+    exp_v2_opaque_payload(r)
+    exp_v2_damaged_payload_skips(r)
+    exp_v2_interleave_guard(r)
+    exp_v2_live_pipe(r, args.reader)
+    exp_v2_no_unsatisfiable_peek(r, args.reader)
+    exp_v2_size_parity(r, args.gen)
+    exp_v2_gen_commands(r, args.gen, args.reader)
     if args.fuzz:
         exp_fuzz(r, args.reader, args.fuzz, args.gen)
+        exp_v2_fuzz(r, args.reader, args.fuzz, args.gen)
     if not args.skip_large:
         exp_large(r, args.gen)
 

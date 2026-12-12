@@ -1,23 +1,35 @@
-// gwgen: reference generator for the GWR1 capture archive format.
+// gwgen: reference generator for the GWR1/GWR2 capture archive formats.
+//
+// GWR2 (version 2) is the default output; every command that emits ordinary
+// frames accepts --version 1 to produce GWR1 instead.  retr/retrend exist
+// only for GWR2.
 //
 // Modes:
 //
 //   gwgen make --out FILE [--interleave] [--fragment-max N] [--seed N]
-//              [--id N] [--open-ids N,M,...] LEN[:NAME] LEN[:NAME] ...
+//              [--id N] [--open-ids N,M,...] [--version 1|2]
+//              LEN[:NAME] LEN[:NAME] ...
 //       Writes the capture stream to FILE ("-" = stdout) and, for specs that
 //       name a file, the original record bytes to that file.  Record bytes are
 //       deterministic: splitmix64(seed, record_id, offset).  Records whose id
 //       is listed by --open-ids get no END frame (they stay "in progress").
 //
-//   gwgen end --out FILE --record LEN --id N [--sha HEX] [--crc N]
+//   gwgen end --out FILE --record LEN --id N [--sha HEX] [--crc N] [--version]
 //       Appends a single END frame (used by fault-injection experiments).
 //
 //   gwgen frag --out FILE --id N --seq OFF --len L [--crc N] [--pad N]
-//              [--seed N] [--fill HEXBYTES]
+//              [--seed N] [--fill HEXBYTES] [--version]
 //       Appends a single FRAG frame.  With --fill, payload is that literal hex
 //       string instead of synthetic bytes (used for conflict/overlap tests).
 //
-//   gwgen abort --out FILE --id N [--text S]
+//   gwgen retr --out FILE --id N --retr-id R --seq OFF --len L
+//              [--seed N] [--fill HEXBYTES]
+//       Appends one chunk (GWR2) of numbered retransmission R.
+//
+//   gwgen retrend --out FILE --id N --retr-id R [--abort] [--seq OFF]
+//       Appends the GWR2 terminator of numbered retransmission R.
+//
+//   gwgen abort --out FILE --id N [--text S] [--version]
 //       Appends an ABORT frame.
 //
 //   gwgen dump FILE
@@ -95,14 +107,15 @@ void hash_record(uint64_t seed, uint64_t rec, uint64_t len, uint32_t* crc_out, u
 }
 
 void emit_header(std::vector<uint8_t>& out, uint8_t type, uint64_t rec, uint64_t seq,
-                 uint32_t payload_len, uint32_t payload_crc) {
+                 uint32_t payload_len, uint32_t payload_crc, uint8_t version = kVersion2,
+                 uint32_t retr_id = 0) {
     uint8_t h[40];
     std::memset(h, 0, sizeof h);
     h[0] = kMagic0;
     h[1] = kMagic1;
-    h[2] = kMagic2;
-    h[3] = kMagic3;
-    h[4] = kVersion;
+    h[2] = kMagic2R1;
+    h[3] = version == kVersion2 ? kMagic3V2 : kMagic3V1;
+    h[4] = version;
     h[5] = type;
     h[7] = kHeaderLen;
     h[12] = static_cast<uint8_t>(payload_len);
@@ -115,6 +128,10 @@ void emit_header(std::vector<uint8_t>& out, uint8_t type, uint64_t rec, uint64_t
     h[33] = static_cast<uint8_t>(payload_crc >> 8);
     h[34] = static_cast<uint8_t>(payload_crc >> 16);
     h[35] = static_cast<uint8_t>(payload_crc >> 24);
+    h[36] = static_cast<uint8_t>(retr_id);
+    h[37] = static_cast<uint8_t>(retr_id >> 8);
+    h[38] = static_cast<uint8_t>(retr_id >> 16);
+    h[39] = static_cast<uint8_t>(retr_id >> 24);
     uint32_t hc = crc32_ieee(h + 12, 28);
     h[8] = static_cast<uint8_t>(hc);
     h[9] = static_cast<uint8_t>(hc >> 8);
@@ -174,34 +191,65 @@ struct Out {
     }
 };
 
-void emit_frag(Out& out, uint64_t rec, uint64_t seq, const std::vector<uint8_t>& payload) {
+void emit_frag(Out& out, uint64_t rec, uint64_t seq, const std::vector<uint8_t>& payload,
+               uint8_t version = kVersion2) {
     std::vector<uint8_t> b;
     uint32_t crc = crc32_ieee(payload.data(), payload.size());
-    emit_header(b, kTypeFrag, rec, seq, static_cast<uint32_t>(payload.size()), crc);
+    emit_header(b, kTypeFrag, rec, seq, static_cast<uint32_t>(payload.size()), crc, version);
     b.insert(b.end(), payload.begin(), payload.end());
     size_t pad = frame_pad(static_cast<uint32_t>(payload.size()));
     b.insert(b.end(), pad, 0);
     out.write_bytes(b);
 }
 
-void emit_end(Out& out, uint64_t rec, uint64_t len, uint32_t crc, const uint8_t sha[32]) {
+// One chunk of a numbered retransmission (version 2 only).
+void emit_retr(Out& out, uint64_t rec, uint32_t retr_id, uint64_t seq,
+               const std::vector<uint8_t>& payload) {
+    std::vector<uint8_t> b;
+    uint32_t crc = crc32_ieee(payload.data(), payload.size());
+    emit_header(b, kTypeRetr, rec, seq, static_cast<uint32_t>(payload.size()), crc,
+                kVersion2, retr_id);
+    b.insert(b.end(), payload.begin(), payload.end());
+    size_t pad = frame_pad(static_cast<uint32_t>(payload.size()));
+    b.insert(b.end(), pad, 0);
+    out.write_bytes(b);
+}
+
+// Terminator of a numbered retransmission: status 0 complete, 1 aborted.
+void emit_retr_end(Out& out, uint64_t rec, uint32_t retr_id, uint32_t status, uint64_t seq) {
+    uint8_t p[kRetrEndPayloadLen];
+    for (int i = 0; i < 4; ++i) p[i] = static_cast<uint8_t>(retr_id >> (8 * i));
+    for (int i = 0; i < 4; ++i) p[4 + i] = static_cast<uint8_t>(status >> (8 * i));
+    for (int i = 0; i < 8; ++i) p[8 + i] = static_cast<uint8_t>(seq >> (8 * i));
+    std::vector<uint8_t> b;
+    emit_header(b, kTypeRetrEnd, rec, seq, kRetrEndPayloadLen,
+                crc32_ieee(p, kRetrEndPayloadLen), kVersion2, retr_id);
+    b.insert(b.end(), p, p + kRetrEndPayloadLen);
+    size_t pad = frame_pad(kRetrEndPayloadLen);
+    b.insert(b.end(), pad, 0);
+    out.write_bytes(b);
+}
+
+void emit_end(Out& out, uint64_t rec, uint64_t len, uint32_t crc, const uint8_t sha[32],
+              uint8_t version = kVersion2) {
     uint8_t p[kEndPayloadLen];
     for (int i = 0; i < 8; ++i) p[i] = static_cast<uint8_t>(len >> (8 * i));
     for (int i = 0; i < 4; ++i) p[8 + i] = static_cast<uint8_t>(crc >> (8 * i));
     std::memcpy(p + 12, sha, 32);
     std::vector<uint8_t> b;
-    emit_header(b, kTypeEnd, rec, len, kEndPayloadLen, crc32_ieee(p, kEndPayloadLen));
+    emit_header(b, kTypeEnd, rec, len, kEndPayloadLen, crc32_ieee(p, kEndPayloadLen), version);
     b.insert(b.end(), p, p + kEndPayloadLen);
     size_t pad = frame_pad(kEndPayloadLen);
     b.insert(b.end(), pad, 0);
     out.write_bytes(b);
 }
 
-void emit_abort(Out& out, uint64_t rec, const std::string& text) {
+void emit_abort(Out& out, uint64_t rec, const std::string& text,
+                uint8_t version = kVersion2) {
     std::vector<uint8_t> p(text.begin(), text.end());
     std::vector<uint8_t> b;
     emit_header(b, kTypeAbort, rec, 0, static_cast<uint32_t>(p.size()),
-                crc32_ieee(p.data(), p.size()));
+                crc32_ieee(p.data(), p.size()), version);
     b.insert(b.end(), p.begin(), p.end());
     size_t pad = frame_pad(static_cast<uint32_t>(p.size()));
     b.insert(b.end(), pad, 0);
@@ -228,6 +276,7 @@ int cmd_make(int argc, char** argv) {
     uint64_t frag_max = 1u << 20;
     uint64_t seed = 1;
     uint64_t next_id = 1;
+    uint8_t version = kVersion2;
     std::vector<uint64_t> open_ids;
     for (int i = 0; i < argc; ++i) {
         std::string a = argv[i];
@@ -236,6 +285,7 @@ int cmd_make(int argc, char** argv) {
         else if (a == "--fragment-max") frag_max = parse_u64(argv[++i]);
         else if (a == "--seed") seed = parse_u64(argv[++i]);
         else if (a == "--id") next_id = parse_u64(argv[++i]);
+        else if (a == "--version") version = static_cast<uint8_t>(parse_u64(argv[++i]));
         else if (a == "--open-ids") {
             std::string list = argv[++i];
             size_t p = 0;
@@ -276,6 +326,10 @@ int cmd_make(int argc, char** argv) {
     }
     if (specs.empty()) {
         std::fprintf(stderr, "gwgen: no records requested\n");
+        return 2;
+    }
+    if (version != kVersion1 && version != kVersion2) {
+        std::fprintf(stderr, "gwgen: --version must be 1 or 2\n");
         return 2;
     }
     // Original bytes on disk first.
@@ -333,14 +387,14 @@ int cmd_make(int argc, char** argv) {
             while (produced < frags.size() && frags[produced].rec == specs[k].id) {
                 emit_frag(out, frags[produced].rec, frags[produced].seq,
                           payload_for(seed, frags[produced].rec, frags[produced].seq,
-                                      static_cast<uint32_t>(frags[produced].len)));
+                                      static_cast<uint32_t>(frags[produced].len)), version);
                 ++produced;
             }
             if (!is_open(specs[k].id)) {
                 uint32_t crc;
                 uint8_t sha[32];
                 hash_record(seed, specs[k].id, specs[k].len, &crc, sha);
-                emit_end(out, specs[k].id, specs[k].len, crc, sha);
+                emit_end(out, specs[k].id, specs[k].len, crc, sha, version);
             }
         }
     } else {
@@ -363,13 +417,13 @@ int cmd_make(int argc, char** argv) {
                 queue[k].erase(queue[k].begin());
                 emit_frag(out, frags[f].rec, frags[f].seq,
                           payload_for(seed, frags[f].rec, frags[f].seq,
-                                      static_cast<uint32_t>(frags[f].len)));
+                                      static_cast<uint32_t>(frags[f].len)), version);
                 more = true;
                 if (queue[k].empty() && !is_open(specs[k].id)) {
                     uint32_t crc;
                     uint8_t sha[32];
                     hash_record(seed, specs[k].id, specs[k].len, &crc, sha);
-                    emit_end(out, specs[k].id, specs[k].len, crc, sha);
+                    emit_end(out, specs[k].id, specs[k].len, crc, sha, version);
                 }
             }
         }
@@ -385,6 +439,7 @@ int cmd_frag(int argc, char** argv) {
     uint64_t seed = 1;
     int64_t crc = -1;
     int64_t pad = -1;
+    uint8_t version = kVersion2;
     std::string fill;
     for (int i = 0; i < argc; ++i) {
         std::string a = argv[i];
@@ -395,6 +450,7 @@ int cmd_frag(int argc, char** argv) {
         else if (a == "--seed") seed = parse_u64(argv[++i]);
         else if (a == "--crc") crc = static_cast<int64_t>(parse_u64(argv[++i]));
         else if (a == "--pad") pad = static_cast<int64_t>(parse_u64(argv[++i]));
+        else if (a == "--version") version = static_cast<uint8_t>(parse_u64(argv[++i]));
         else if (a == "--fill") fill = argv[++i];
         else {
             std::fprintf(stderr, "gwgen frag: unknown option %s\n", a.c_str());
@@ -403,6 +459,10 @@ int cmd_frag(int argc, char** argv) {
     }
     if (rec == 0) {
         std::fprintf(stderr, "gwgen frag: --id required\n");
+        return 2;
+    }
+    if (version != kVersion1 && version != kVersion2) {
+        std::fprintf(stderr, "gwgen frag: --version must be 1 or 2\n");
         return 2;
     }
     std::vector<uint8_t> payload;
@@ -423,7 +483,7 @@ int cmd_frag(int argc, char** argv) {
     std::vector<uint8_t> b;
     uint32_t crcv = crc < 0 ? crc32_ieee(payload.data(), payload.size())
                             : static_cast<uint32_t>(crc);
-    emit_header(b, kTypeFrag, rec, seq, static_cast<uint32_t>(payload.size()), crcv);
+    emit_header(b, kTypeFrag, rec, seq, static_cast<uint32_t>(payload.size()), crcv, version);
     b.insert(b.end(), payload.begin(), payload.end());
     size_t realpad = pad < 0 ? frame_pad(static_cast<uint32_t>(payload.size()))
                              : static_cast<size_t>(pad);
@@ -433,10 +493,96 @@ int cmd_frag(int argc, char** argv) {
     return 0;
 }
 
+// gwgen retr --out F --id REC --retr-id N --seq OFF --len L [--seed N]
+//             [--fill HEXBYTES]
+// Appends one chunk of a version-2 numbered retransmission.
+int cmd_retr(int argc, char** argv) {
+    std::string outpath = "-";
+    uint64_t rec = 0, seq = 0, len = 0, seed = 1;
+    uint64_t retr_id = 0;
+    std::string fill;
+    for (int i = 0; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--out") outpath = argv[++i];
+        else if (a == "--id") rec = parse_u64(argv[++i]);
+        else if (a == "--retr-id") retr_id = parse_u64(argv[++i]);
+        else if (a == "--seq") seq = parse_u64(argv[++i]);
+        else if (a == "--len") len = parse_u64(argv[++i]);
+        else if (a == "--seed") seed = parse_u64(argv[++i]);
+        else if (a == "--fill") fill = argv[++i];
+        else {
+            std::fprintf(stderr, "gwgen retr: unknown option %s\n", a.c_str());
+            return 2;
+        }
+    }
+    if (rec == 0 || retr_id == 0) {
+        std::fprintf(stderr, "gwgen retr: --id and --retr-id are required\n");
+        return 2;
+    }
+    if (retr_id > 0xFFFFFFFFull || len > kMaxFramePayload) {
+        std::fprintf(stderr, "gwgen retr: retr-id or length out of range\n");
+        return 2;
+    }
+    std::vector<uint8_t> payload;
+    if (!fill.empty()) {
+        for (size_t i = 0; i + 1 < fill.size(); i += 2)
+            payload.push_back(static_cast<uint8_t>(std::strtoul(fill.substr(i, 2).c_str(), nullptr, 16)));
+        if (payload.size() != len) {
+            std::fprintf(stderr, "gwgen retr: --fill is %zu bytes, --len is %llu\n",
+                         payload.size(), static_cast<unsigned long long>(len));
+            return 2;
+        }
+    } else {
+        payload = payload_for(seed, rec, seq, static_cast<uint32_t>(len));
+    }
+    Out out;
+    out.path = outpath;
+    out.open();
+    emit_retr(out, rec, static_cast<uint32_t>(retr_id), seq, payload);
+    out.close();
+    return 0;
+}
+
+// gwgen retrend --out F --id REC --retr-id N [--abort] [--seq OFF]
+// Appends the terminator of a version-2 numbered retransmission.
+int cmd_retr_end(int argc, char** argv) {
+    std::string outpath = "-";
+    uint64_t rec = 0, retr_id = 0, seq = 0;
+    bool abort_flag = false;
+    for (int i = 0; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--out") outpath = argv[++i];
+        else if (a == "--id") rec = parse_u64(argv[++i]);
+        else if (a == "--retr-id") retr_id = parse_u64(argv[++i]);
+        else if (a == "--seq") seq = parse_u64(argv[++i]);
+        else if (a == "--abort") abort_flag = true;
+        else {
+            std::fprintf(stderr, "gwgen retrend: unknown option %s\n", a.c_str());
+            return 2;
+        }
+    }
+    if (rec == 0 || retr_id == 0) {
+        std::fprintf(stderr, "gwgen retrend: --id and --retr-id are required\n");
+        return 2;
+    }
+    if (retr_id > 0xFFFFFFFFull) {
+        std::fprintf(stderr, "gwgen retrend: --retr-id out of range\n");
+        return 2;
+    }
+    Out out;
+    out.path = outpath;
+    out.open();
+    emit_retr_end(out, rec, static_cast<uint32_t>(retr_id),
+                  abort_flag ? kRetrStatusAbort : kRetrStatusComplete, seq);
+    out.close();
+    return 0;
+}
+
 int cmd_end(int argc, char** argv) {
     std::string outpath = "-";
     uint64_t rec = 0, len = 0;
     uint64_t seed = 1;
+    uint8_t version = kVersion2;
     std::string shahex;
     int64_t crc = -1;
     for (int i = 0; i < argc; ++i) {
@@ -445,6 +591,7 @@ int cmd_end(int argc, char** argv) {
         else if (a == "--id") rec = parse_u64(argv[++i]);
         else if (a == "--record") len = parse_u64(argv[++i]);
         else if (a == "--seed") seed = parse_u64(argv[++i]);
+        else if (a == "--version") version = static_cast<uint8_t>(parse_u64(argv[++i]));
         else if (a == "--sha") shahex = argv[++i];
         else if (a == "--crc") crc = static_cast<int64_t>(parse_u64(argv[++i]));
         else {
@@ -454,6 +601,10 @@ int cmd_end(int argc, char** argv) {
     }
     if (rec == 0) {
         std::fprintf(stderr, "gwgen end: --id required\n");
+        return 2;
+    }
+    if (version != kVersion1 && version != kVersion2) {
+        std::fprintf(stderr, "gwgen end: --version must be 1 or 2\n");
         return 2;
     }
     uint32_t crcv;
@@ -469,7 +620,7 @@ int cmd_end(int argc, char** argv) {
     Out out;
     out.path = outpath;
     out.open();
-    emit_end(out, rec, len, crcv, sha);
+    emit_end(out, rec, len, crcv, sha, version);
     out.close();
     return 0;
 }
@@ -477,11 +628,13 @@ int cmd_end(int argc, char** argv) {
 int cmd_abort(int argc, char** argv) {
     std::string outpath = "-";
     uint64_t rec = 0;
+    uint8_t version = kVersion2;
     std::string text = "aborted";
     for (int i = 0; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--out") outpath = argv[++i];
         else if (a == "--id") rec = parse_u64(argv[++i]);
+        else if (a == "--version") version = static_cast<uint8_t>(parse_u64(argv[++i]));
         else if (a == "--text") text = argv[++i];
         else {
             std::fprintf(stderr, "gwgen abort: unknown option %s\n", a.c_str());
@@ -492,10 +645,14 @@ int cmd_abort(int argc, char** argv) {
         std::fprintf(stderr, "gwgen abort: --id required\n");
         return 2;
     }
+    if (version != kVersion1 && version != kVersion2) {
+        std::fprintf(stderr, "gwgen abort: --version must be 1 or 2\n");
+        return 2;
+    }
     Out out;
     out.path = outpath;
     out.open();
-    emit_abort(out, rec, text);
+    emit_abort(out, rec, text, version);
     out.close();
     return 0;
 }
@@ -518,12 +675,16 @@ int cmd_dump(int argc, char** argv) {
         if (parse_fixed_header(buf.data() + i, &h) &&
             i + 40 + h.payload_len <= buf.size() &&
             crc32_ieee(buf.data() + i + 40, h.payload_len) == h.payload_crc) {
-            std::printf("{\"offset\":%llu,\"type\":\"%s\",\"record_id\":%llu,\"seq\":%llu,"
-                        "\"payload_len\":%u}\n",
+            const char* tname = h.type == kTypeFrag ? "frag"
+                              : h.type == kTypeEnd ? "end"
+                              : h.type == kTypeAbort ? "abort"
+                              : h.type == kTypeRetr ? "retr" : "retrend";
+            std::printf("{\"offset\":%llu,\"version\":%u,\"type\":\"%s\",\"record_id\":%llu,"
+                        "\"seq\":%llu,\"payload_len\":%u,\"retr_id\":%u}\n",
                         static_cast<unsigned long long>(i),
-                        h.type == kTypeFrag ? "frag" : h.type == kTypeEnd ? "end" : "abort",
+                        static_cast<unsigned>(h.version), tname,
                         static_cast<unsigned long long>(h.record_id),
-                        static_cast<unsigned long long>(h.seq), h.payload_len);
+                        static_cast<unsigned long long>(h.seq), h.payload_len, h.retr_id);
             size_t next = i + 40 + h.payload_len + frame_pad(h.payload_len);
             i = next > i ? next : i + 1;
             offset = i;
@@ -577,12 +738,15 @@ int cmd_selftest() {
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr,
-                     "usage: gwgen make|frag|end|abort|dump|selftest ... (see source header)\n");
+                     "usage: gwgen make|frag|retr|retrend|end|abort|dump|selftest ... "
+                     "(see source header)\n");
         return 2;
     }
     std::string cmd = argv[1];
     if (cmd == "make") return cmd_make(argc - 2, argv + 2);
     if (cmd == "frag") return cmd_frag(argc - 2, argv + 2);
+    if (cmd == "retr") return cmd_retr(argc - 2, argv + 2);
+    if (cmd == "retrend") return cmd_retr_end(argc - 2, argv + 2);
     if (cmd == "end") return cmd_end(argc - 2, argv + 2);
     if (cmd == "abort") return cmd_abort(argc - 2, argv + 2);
     if (cmd == "dump") return cmd_dump(argc - 2, argv + 2);

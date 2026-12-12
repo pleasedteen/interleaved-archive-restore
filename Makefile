@@ -36,6 +36,7 @@ san: $(BIN)/gwread_san
 
 bench: all
 	bash scripts/bench_streaming.sh $(BIN)/gwread $(BIN)/gwgen
+	bash scripts/bench_retransmit.sh $(BIN)/gwread $(BIN)/gwgen
 
 example: | $(BIN)
 	$(CXX) -std=c++17 -O2 -o $(BIN)/read_results examples/read_results.cpp -lcrypto

@@ -1,4 +1,4 @@
-// gwread: streaming recovery reader for the GWR1 capture archive format.
+// gwread: streaming recovery reader for the GWR1/GWR2 capture archive formats.
 //
 // The reader consumes a capture stream strictly sequentially (read(2) only:
 // no seeking, no rewind), reconstructs each record in a private staging area,
@@ -7,11 +7,19 @@
 // gateway's CRC-32 and SHA-256.  Records that fail are reported by id only;
 // no bytes of a failed record ever appear in the public result directory.
 //
+// Both wire versions are accepted (see src/wire.hpp): GWR1 resynchronises by
+// scanning after a damaged frame, while GWR2 frames are self-delimiting and
+// their payload bytes are never inspected for headers.  GWR2 numbered
+// retransmissions (RETR/RETREND) let the gateway abort a cut-short
+// retransmission with a small marker frame, so only the owning record fails
+// and later records are still delivered while the input stream is open.
+//
 // Memory: one bounded input window (8 MiB + 64 KiB), a 1 MiB hashing buffer,
-// 288 KiB of coverage/compare buffers, and O(1) bookkeeping per open record.
-// Exact per-byte coverage is kept in a bitmap file in the staging area, never
-// in RAM, so the resident set does not grow with record size or fragment
-// count.  Measured peak (VmHWM): ~6 MiB; ceiling for this task is 64 MiB.
+// 288 KiB of coverage/compare buffers, and O(1) bookkeeping per open record
+// and per open retransmission.  Exact per-byte coverage is kept in a bitmap
+// file in the staging area, never in RAM, so the resident set does not grow
+// with record size, fragment count or retransmission count.  Measured peak
+// (VmHWM): ~7 MiB; ceiling for this task is 64 MiB.
 //
 // Result layout (see README.md):
 //   OUT/rec-<id:016x>.bin   one file per delivered record, original bytes
@@ -79,6 +87,10 @@ struct Rec {
     uint64_t cov_size = 0;   // current length of the coverage bitmap file, in bytes
     bool failed = false;
     bool published = false;
+    // Version-2 numbered retransmissions.  At most one retransmission is open
+    // per record; retr_open == 0 means none.  State is O(1): chunks stream
+    // straight into the on-disk staging area.
+    uint32_t retr_open = 0;
 
     Rec() = default;
     Rec(const Rec&) = delete;
@@ -86,7 +98,7 @@ struct Rec {
     Rec(Rec&& o) noexcept
         : id(o.id), data_fd(o.data_fd), cov_fd(o.cov_fd), data_path(std::move(o.data_path)),
           cov_path(std::move(o.cov_path)), max_end(o.max_end), cov_size(o.cov_size),
-          failed(o.failed), published(o.published) {
+          failed(o.failed), published(o.published), retr_open(o.retr_open) {
         o.data_fd = o.cov_fd = -1;
     }
     Rec& operator=(Rec&& o) noexcept {
@@ -100,6 +112,7 @@ struct Rec {
             cov_size = o.cov_size;
             failed = o.failed;
             published = o.published;
+            retr_open = o.retr_open;
             o.data_fd = o.cov_fd = -1;
         }
         return *this;
@@ -488,6 +501,11 @@ struct Mgr {
             c.stats.frames_ignored++;
             return;
         }
+        if (r.retr_open != 0) {
+            // A numbered retransmission owns the record until its RETREND.
+            report_failure(c, r, "retransmit_interleaved");
+            return;
+        }
         if (len == 0) return;
         if (end > r.max_end) r.max_end = end;
         bool conflict = false;
@@ -501,10 +519,73 @@ struct Mgr {
         }
     }
 
+    // Version 2: one chunk of a numbered retransmission.  Chunks are merged
+    // exactly like FRAG payloads into the record's private staging area; the
+    // retransmission as a whole is committed or discarded only at RETREND.
+    void retr(const Header& h, const uint8_t* payload) {
+        uint64_t len = h.payload_len;
+        uint64_t end = h.seq + len;
+        if (h.seq > c.opt.max_record || end > c.opt.max_record || end < h.seq) {
+            fail(h.record_id, "offset_out_of_range");
+            return;
+        }
+        Rec& r = get(h.record_id);
+        if (r.failed || r.published) {
+            c.stats.frames_ignored++;
+            return;
+        }
+        if (r.retr_open == 0) {
+            r.retr_open = h.retr_id;
+        } else if (r.retr_open != h.retr_id) {
+            // A second retransmission starts before the first one ended:
+            // the record's framing is no longer recoverable.
+            report_failure(c, r, "retransmit_interleaved");
+            return;
+        }
+        if (len == 0) return;
+        if (end > r.max_end) r.max_end = end;
+        bool conflict = false;
+        if (!frag_write(r, h.seq, payload, len, &conflict)) {
+            if (conflict) {
+                report_failure(c, r, "conflict");
+                return;
+            }
+            std::fprintf(stderr, "gwread: staging I/O failed: %s\n", std::strerror(errno));
+            std::exit(2);
+        }
+    }
+
+    // Version 2: terminator of a numbered retransmission.  status 1 means the
+    // gateway cut the retransmission short; only the owning record fails.
+    // The marker is its own small frame, so a cut retransmission never blocks
+    // frames of later records behind it.
+    void retr_end(const Header& h, const uint8_t* payload) {
+        uint32_t retr_id = rd_u32(payload);
+        uint32_t status = rd_u32(payload + 4);
+        Rec& r = get(h.record_id);
+        if (r.failed || r.published) {
+            c.stats.frames_ignored++;
+            return;
+        }
+        if (r.retr_open != retr_id) {
+            report_failure(c, r, "retransmit_orphan");
+            return;
+        }
+        r.retr_open = 0;
+        if (status != kRetrStatusComplete) {
+            report_failure(c, r, "retransmit_truncated");
+            return;
+        }
+    }
+
     void end(const Header& h, const uint8_t* payload) {
         Rec& r = get(h.record_id);
         if (r.failed || r.published) {
             c.stats.frames_ignored++;
+            return;
+        }
+        if (r.retr_open != 0) {
+            report_failure(c, r, "retransmit_unterminated");
             return;
         }
         uint64_t len = rd_u64(payload);
@@ -559,6 +640,7 @@ struct Mgr {
             c.stats.frames_ignored++;
             return;
         }
+        r.retr_open = 0;
         report_failure(c, r, "aborted");
     }
 
@@ -566,11 +648,12 @@ struct Mgr {
     // still identify a record, so the record can be reported as failed even
     // when its fragment is unusable.
     void invalid_header(const uint8_t* p) {
-        if (!magic_at(p) || p[7] != kHeaderLen) return;
+        if (!known_magic_at(p) || p[7] != kHeaderLen) return;
+        if (p[4] != kVersion1 && p[4] != kVersion2) return;
         if (rd_u32(p + 8) != crc32_ieee(p + 12, 28)) return;
         uint64_t id = rd_u64(p + 16);
         if (id == 0 || id >= 0xFFFFFFFFFFFFFFFEull) return;
-        if (p[5] < kTypeFrag || p[5] > kTypeAbort) return;
+        if (p[5] < kTypeFrag || p[5] > (p[4] == kVersion2 ? kTypeRetrEnd : kTypeAbort)) return;
         fail(id, "invalid_header");
         c.stats.frames_damaged++;
     }
@@ -829,12 +912,16 @@ int main(int argc, char** argv) {
                 src.advance(1);
                 continue;
             }
+            const bool v2 = h.version == kVersion2;
             if (h.payload_len != 0 && h.seq > c.opt.max_record) {
                 // Well-formed header naming an impossible offset: the record
                 // cannot be honoured, but the frame itself is still valid.
                 report_failure(c, mgr.get(h.record_id), "offset_out_of_range");
                 c.stats.frames_damaged++;
-                src.advance(1);
+                if (v2)
+                    src.advance(40 + h.payload_len + frame_pad(h.payload_len));
+                else
+                    src.advance(1);
                 continue;
             }
             size_t frame_need = 40 + static_cast<size_t>(h.payload_len);
@@ -844,12 +931,27 @@ int main(int argc, char** argv) {
                     cleanup(c);
                     return 2;
                 }
-                // Fewer bytes remain than this header claims: the payload is
-                // short (transport truncation or a damaged header).  The
-                // record cannot be trusted; resynchronise one byte later so
-                // that any later frames packed into the remaining bytes are
-                // still found.  (At true end-of-stream this simply runs off
-                // the buffer.)
+                if (v2) {
+                    // A v2 frame whose body never fully arrives is a physical
+                    // truncation of the stream.  Frames are self-delimiting,
+                    // so nothing after this frame can be framed either: stop
+                    // here instead of blocking or scanning payload bytes.
+                    Rec& short_r = mgr.get(h.record_id);
+                    if (h.type == kTypeRetr &&
+                        (h.retr_id != 0 || short_r.retr_open != 0)) {
+                        if (!short_r.failed && !short_r.published)
+                            report_failure(c, short_r, "retransmit_truncated");
+                    } else {
+                        report_failure(c, short_r, "damaged_fragment");
+                    }
+                    c.stats.frames_damaged++;
+                    break;
+                }
+                // v1: fewer bytes remain than this header claims.  The record
+                // cannot be trusted; resynchronise one byte later so that any
+                // later frames packed into the remaining bytes are still
+                // found.  (At true end-of-stream this simply runs off the
+                // buffer.)
                 report_failure(c, mgr.get(h.record_id), "damaged_fragment");
                 c.stats.frames_damaged++;
                 src.advance(1);
@@ -859,9 +961,18 @@ int main(int argc, char** argv) {
             if (crc32_ieee(payload, h.payload_len) != h.payload_crc) {
                 report_failure(c, mgr.get(h.record_id), "damaged_fragment");
                 c.stats.frames_damaged++;
-                // The declared length cannot be trusted: resynchronise one
-                // byte later and scan for the next self-identifying header.
-                src.advance(1);
+                if (v2) {
+                    // The declared length is authoritative in v2: skip the
+                    // whole frame.  Payload bytes are never interpreted as
+                    // headers, so a record body containing another record's
+                    // full encoding is treated as opaque content.
+                    src.advance(frame_need + frame_pad(h.payload_len));
+                } else {
+                    // v1: the declared length cannot be trusted; resynchronise
+                    // one byte later and scan for the next self-identifying
+                    // header.
+                    src.advance(1);
+                }
                 continue;
             }
             c.stats.frames_ok++;
@@ -869,8 +980,12 @@ int main(int argc, char** argv) {
                 mgr.frag(h, payload);
             } else if (h.type == kTypeEnd) {
                 mgr.end(h, payload);
-            } else {
+            } else if (h.type == kTypeAbort) {
                 mgr.abort_marker(h);
+            } else if (h.type == kTypeRetr) {
+                mgr.retr(h, payload);
+            } else {
+                mgr.retr_end(h, payload);
             }
             size_t pad = frame_pad(h.payload_len);
             src.advance(frame_need);
@@ -884,7 +999,10 @@ int main(int argc, char** argv) {
 
     for (auto& kv : c.recs) {
         Rec& r = kv.second;
-        if (!r.failed && !r.published) report_failure(c, r, "end_marker_missing");
+        if (!r.failed && !r.published) {
+            if (r.retr_open != 0) report_failure(c, r, "retransmit_truncated");
+            else report_failure(c, r, "end_marker_missing");
+        }
     }
 
     uint64_t peak = peak_rss_kib();
