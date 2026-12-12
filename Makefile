@@ -1,7 +1,7 @@
 # Plain-make build (no cmake required).
 #
 #   make            build/gwread and build/gwgen
-#   make test       run the acceptance experiments (22 cases)
+#   make test       run the acceptance experiments (27 cases)
 #   make san        same suite under ASan/UBSan with 200 mutated streams
 #   make bench      requirement scenario (96 MiB x 2) through stdin
 #   make example    build the result-consumer example

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Large streaming experiment: two 96 MiB records in flight, fragments of at
 # most 1 MiB interleaved, stream read sequentially through stdin.  Reports the
-# reader's peak resident set (must stay under 64 MiB) and checks the bytes of
-# a record that closes mid-stream.
+# peak resident set of both commands (each must stay under 64 MiB) and checks
+# the bytes of a record that closes mid-stream.
 set -eu
 cd "$(dirname "$0")/.."
 READER=${1:-build/gwread}
@@ -22,9 +22,9 @@ SMALL=$((8*MIB))
 ls -l "$WORK/stream.bin"
 
 mkdir -p "$WORK/out"
-python3 - "$READER" "$WORK" <<'PY'
+python3 - "$READER" "$GEN" "$WORK" <<'PY'
 import resource, subprocess, sys, time, json, os, hashlib
-reader, work = sys.argv[1], sys.argv[2]
+reader, gen, work = sys.argv[1], sys.argv[2], sys.argv[3]
 # Wait for the child only (RUSAGE_CHILDREN is per-process and would include
 # anything this script ran before the reader).
 t0 = time.time()
@@ -32,12 +32,19 @@ t0 = time.time()
 with open(os.path.join(work, "stream.bin"), "rb") as f:
     p = subprocess.run([reader, "--out", os.path.join(work, "out"),
                         "--in", "-", "--quiet"], stdin=f, capture_output=True)
+# The generator's dump must inspect the same volume within the same bound.
+with open(os.path.join(work, "stream.bin"), "rb") as f:
+    g = subprocess.run([gen, "dump", "/dev/stdin"], stdin=f,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 dt = time.time() - t0
 ru = resource.getrusage(resource.RUSAGE_CHILDREN)
-print("exit: %d   elapsed: %.2fs   reader peak RSS: %d KiB (%.1f MiB)"
+print("gwread exit: %d   elapsed: %.2fs   combined peak RSS: %d KiB (%.1f MiB)"
       % (p.returncode, dt, ru.ru_maxrss, ru.ru_maxrss / 1024.0))
+print("gwgen dump exit: %d" % g.returncode)
 if p.returncode != 0:
     print(p.stderr.decode()[:500])
+if g.returncode != 0:
+    print("dump failed:", g.stderr.decode()[:500])
 m = {}
 for line in open(os.path.join(work, "out", "manifest.jsonl")):
     e = json.loads(line)
@@ -54,7 +61,7 @@ if m.get(3, {}).get("status") == "ok":
     want = open(os.path.join(work, "rec3.orig"), "rb").read()
     print("record 3 bytes identical to original:", hashlib.sha256(got).digest()
           == hashlib.sha256(want).digest())
-assert ru.ru_maxrss < 64 * 1024, "RSS over 64 MiB"
+assert ru.ru_maxrss < 64 * 1024, "RSS over 64 MiB (reader or dump)"
 print("PASS: peak RSS under 64 MiB")
 PY
 echo "artifacts: $WORK"

@@ -65,9 +65,15 @@ every later record in the stream is still delivered.
 -----------------------------
 
   * Sequential input only.  The input is read with read(2); no seeking.
-  * Per-record isolation.  Bytes of a record are assembled in a private
-    staging area (mode 0700) and never appear in the result directory before
-    the record is verified and committed.
+  * Per-record isolation.  Bytes of a record are assembled in a private,
+    unnamed staging file (an anonymous inode created inside the result
+    directory, mode 0600) and acquire their public name only after the record
+    is verified and committed.  Nothing is written outside `--out`, and no
+    separate scratch volume or temporary-file space is needed: a read-only
+    capture volume plus a writable result directory is enough.
+  * No scratch space on the capture volume.  A record's staged bytes occupy
+    anonymous inodes in the output filesystem.  A failed record's inode is
+    dropped the moment the failure is seen, so its bytes never gain a name.
   * Streaming delivery.  As soon as a record's END frame is seen and the
     record verifies, its file appears in the result directory, even though
     the input stream is still open and other records are still arriving.
@@ -77,12 +83,24 @@ every later record in the stream is still delivered.
     content, damaged fragments, digest mismatch, an abort, or end-of-stream
     without an END all produce a manifest entry naming the record id and the
     reason.  No content of a failed record is visible in the public result.
-  * Bounded memory.  The resident set of the reader is independent of
-    record size, fragment size, and fragment count: one input window
-    (8 MiB + 64 KiB), one 1 MiB hashing buffer, and 320 KiB of merge
-    buffers.  Requirement scenario (two 96 MiB records in flight, fragments
-    of at most 1 MiB interleaved, read through stdin) runs at ~6 MiB peak
-    resident (the hard ceiling is 64 MiB; see `make bench`).
+  * Conflicts are located in the volume.  When overlapping fragments of the
+    same record disagree, the failure entry also names the earliest record
+    byte on which they disagree, the capture-volume offset at which that byte
+    first arrived, and the capture-volume offset at which the disagreeing
+    fragment carries it (section 3.1).  The entry is written as soon as the
+    disagreeing fragment arrives, i.e. before that record's END marker; the
+    record is isolated and every other record is still delivered.
+  * Bounded memory.  The resident set of the reader is independent of record
+    size and fragment size: one input window (8 MiB + 64 KiB), one 1 MiB
+    hashing buffer, and one 256 KiB compare buffer.  Per open record it keeps
+    a sorted first-arrival index (record span -> volume offset) whose size is
+    O(number of distinct fragments that delivered new bytes), not O(record
+    size) and not O(bytes); retransmissions of already-covered ranges merge
+    into existing entries.  Exact coverage is the union of the index spans, so
+    no per-byte bitmap is kept.  Requirement scenario (two 96 MiB records in
+    flight, fragments of at most 1 MiB interleaved and repeatedly overwritten,
+    read through stdin) runs at ~9.5 MiB peak resident for both `gwread` and
+    `gwgen dump` (the hard ceiling is 64 MiB; see `make bench`).
 
 3. Result directory
 -------------------
@@ -103,7 +121,14 @@ A run writes two kinds of files into the directory given by `--out`:
        "file":"rec-000000000000002b.bin"}
 
       {"event":"record","record_id":42,"record_id_hex":"0x000000000000002a",
-       "status":"failed","reason":"conflict","bytes":0}
+       "status":"failed","reason":"conflict","bytes":0,
+       "record_offset":350,"record_offset_hex":"0x000000000000015e",
+       "conflict_offset":350,
+       "first_volume_offset":41728,"current_volume_offset":90310,
+       "first_arrival_volume_offset":41728,
+       "current_arrival_volume_offset":90310,
+       "conflict":{"record_offset":350,"record_offset_hex":"0x000000000000015e",
+                   "first_volume_offset":41728,"current_volume_offset":90310}}
 
       {"event":"summary","records_ok":2,"records_failed":1,
        "frames_ok":57,"frames_damaged":0,"frames_ignored":1,
@@ -128,9 +153,47 @@ A run writes two kinds of files into the directory given by `--out`:
       The summary line is always last and reports the reader's own peak
       resident set (VmHWM), so the memory bound is observable per run.
 
+      Only `conflict` entries carry the location fields.  `record_offset` /
+      `record_offset_hex` is the position inside the record; the two volume
+      offsets are absolute byte positions on the input volume (see 3.1).  The
+      same three values are also nested under `conflict`, and
+      `conflict_offset` / `first_arrival_volume_offset` /
+      `current_arrival_volume_offset` are aliases, for consumers that prefer
+      those spellings.
+
   Delivered files are immutable and keyed by record id, so a re-run into the
   same directory replaces the manifest (it is truncated at start) and
-  re-delivers files atomically (rename into place).
+  re-delivers files atomically (link into place, replacing an older name
+  in one rename).
+
+3.1 Locating a conflict in the original volume
+----------------------------------------------
+
+A retransmitted fragment that disagrees with bytes already delivered for the
+same record fails that record.  Two positions identify the disagreement:
+
+  * inside the record: the smallest record offset at which this fragment's
+    bytes differ from the bytes that first arrived (not merely the start of
+    the overlap -- the reported byte is the first one that actually differs);
+
+  * on the volume: two absolute byte offsets.  `first_volume_offset` points
+    at the byte that arrived first (inside the earlier fragment's payload) and
+    `current_volume_offset` points at the disagreeing byte inside this
+    fragment's payload.  Reading those two offsets from the original capture
+    volume shows exactly the two bytes that disagree.
+
+Positions are absolute from the start of the volume, so they can be used with
+`dd`, `xxd`, `od`, or any offset-addressed reader.  The reported frame is the
+first fragment of that record that disagrees with bytes already received, and
+its `record_offset` is the earliest disagreeing byte in that fragment, so it is
+also the earliest disagreement the record has produced up to that point.  A
+fragment is reported whole: every overlap it has with earlier bytes is
+examined and the smallest mismatching offset wins, not the first overlap
+encountered.
+
+`gwgen dump` reports the same three positions on the first conflicting frame of
+a record, with `"conflict":true` and the same field names, so an inventory run
+can locate the conflict in the volume without performing a recovery.
 
 4. Reading a recovery result from a local analysis program
 ---------------------------------------------------------
@@ -171,8 +234,9 @@ Example (shell):
 ------------------------------
 
     make                 # builds build/gwread and build/gwgen
-    make test            # 22 experiments: stories, streaming visibility,
-                         # one-byte fragments, 96 MiB x 2 scenario
+    make test            # 27 experiments: stories, conflict location (also
+                         # before END), streaming visibility, one-byte
+                         # fragments, 96 MiB x 2 and RSS for both commands
     make san             # same suite under ASan/UBSan plus 200 mutated streams
     make bench           # requirement scenario through stdin, prints peak RSS
 
@@ -188,10 +252,19 @@ offset), so a fixture's expected bytes can be recomputed independently:
     # results: rec-0000000000000003.bin + manifest.jsonl
     build/gwread --out results --in - < stream.bin   # same, via stdin
 
-`gwgen dump FILE` prints one JSON line per frame for inspection.  The
-individual frame emitters (`gwgen frag|end|abort`) are used by the fault-
-injection fixtures; `gwgen selftest` checks that fragment payloads are exact
-slices of the whole-record stream and that the END digest matches it.
+`gwgen dump FILE` prints one JSON line per frame for inspection.  It walks the
+volume sequentially with a bounded window and keeps only the same O(#fragments)
+first-arrival index as the reader; bytes of earlier fragments are re-read from
+the volume with pread(2), never copied, so its peak resident set is independent
+of record size (the 96 MiB x 2 scenario stays under 64 MiB).  On a fragment
+that conflicts with an earlier one, the frame's line gains
+`"conflict":true` plus `record_offset`, `first_volume_offset` and
+`current_volume_offset` (section 3.1).  Because comparisons re-read the volume,
+conflict checking needs a seekable input; on a pipe dump still lists frames but
+does not check overlaps.  The individual frame emitters (`gwgen
+frag|end|abort`) are used by the fault-injection fixtures; `gwgen selftest`
+checks that fragment payloads are exact slices of the whole-record stream and
+that the END digest matches it.
 
 `tests/data/weave.bin` is a checked-in stream with three records in an
 adversarial delivery order, overlaps and retransmissions; its expected
@@ -203,7 +276,10 @@ semantics are pinned independently of the generator.
 
   * One frame payload: at most 8 MiB.  Records: at most 4 GiB
     (`--max-record-bytes` may lower the accepted ceiling).
-  * Staging space: a record's assembled bytes plus 1 bit per record byte
-    for exact coverage; both live on disk under `--staging` (default: a
-    private directory beside `--out`).  The staging area is removed when the
-    run ends; it never contains a record that was delivered.
+  * Staging space: a record's assembled bytes live in an unnamed (anonymous)
+    file in the `--out` filesystem, so no scratch directory or separate
+    temporary volume is required.  Coverage is derived from the in-memory
+    first-arrival index (O(#fragments)), not from a per-byte bitmap.  A
+    delivered record's inode is linked to its public name; a failed record's
+    inode is released when the failure is seen.  `--staging` is accepted for
+    compatibility but ignored.

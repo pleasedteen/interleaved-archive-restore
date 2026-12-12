@@ -21,7 +21,10 @@
 //       Appends an ABORT frame.
 //
 //   gwgen dump FILE
-//       Prints one JSON line per frame, for debugging.
+//       Prints one JSON line per frame, for debugging.  The walk is streaming
+//       and its memory is bounded (independent of record size); the first
+//       conflicting fragment of a record is flagged with the same
+//       record/volume positions the recovery manifest reports.
 //
 //   gwgen selftest
 //       Checks that fragment payloads are exact slices of the whole-record
@@ -33,6 +36,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -40,6 +44,8 @@
 #include <unistd.h>
 
 #include "crc32.hpp"
+#include "input.hpp"
+#include "reassembly.hpp"
 #include "sha256.hpp"
 #include "wire.hpp"
 
@@ -500,38 +506,112 @@ int cmd_abort(int argc, char** argv) {
     return 0;
 }
 
+// Sequential frame walk over a capture volume.  Memory is bounded: one input
+// window and a per-record first-arrival index whose size is O(#fragments), not
+// O(record size or byte count).  Bytes that arrived earlier are re-read from
+// the volume with pread(2), so no copy of a record (and no scratch file) is
+// ever kept.
+//
+// For a fragment that disagrees with bytes already delivered for the same
+// record, the line for that frame gains
+//
+//   "conflict":true,"record_offset":O,
+//   "first_volume_offset":F,"current_volume_offset":C
+//
+// where O is the earliest byte of the record the fragment disagrees on, F is
+// the volume offset at which that byte first arrived, and C is the volume
+// offset of the same byte inside this fragment.  Both are absolute offsets in
+// the original volume, so the two bytes can be examined in place.
 int cmd_dump(int argc, char** argv) {
     if (argc < 1) return 2;
-    FILE* f = std::fopen(argv[0], "rb");
-    if (!f) {
+    int fd = ::open(argv[0], O_RDONLY);
+    if (fd < 0) {
         std::perror(argv[0]);
         return 2;
     }
-    std::vector<uint8_t> buf;
-    int c;
-    uint64_t offset = 0;
-    while ((c = std::fgetc(f)) != EOF) buf.push_back(static_cast<uint8_t>(c));
-    std::fclose(f);
-    size_t i = 0;
-    while (i + 40 <= buf.size()) {
-        Header h;
-        if (parse_fixed_header(buf.data() + i, &h) &&
-            i + 40 + h.payload_len <= buf.size() &&
-            crc32_ieee(buf.data() + i + 40, h.payload_len) == h.payload_crc) {
-            std::printf("{\"offset\":%llu,\"type\":\"%s\",\"record_id\":%llu,\"seq\":%llu,"
-                        "\"payload_len\":%u}\n",
-                        static_cast<unsigned long long>(i),
-                        h.type == kTypeFrag ? "frag" : h.type == kTypeEnd ? "end" : "abort",
-                        static_cast<unsigned long long>(h.record_id),
-                        static_cast<unsigned long long>(h.seq), h.payload_len);
-            size_t next = i + 40 + h.payload_len + frame_pad(h.payload_len);
-            i = next > i ? next : i + 1;
-            offset = i;
-        } else {
-            ++i;
+    // Conflict comparison re-reads earlier bytes; that needs a seekable input
+    // (a regular file, not a pipe).
+    bool seekable = ::lseek(fd, 0, SEEK_CUR) >= 0;
+    if (!seekable) std::fprintf(stderr, "gwgen dump: input is not seekable; overlapping "
+                                       "fragments will not be checked for conflicts\n");
+
+    struct VolStore : StoredBytes {
+        int fd;
+        bool ok = true;
+        explicit VolStore(int f) : fd(f) {}
+        bool read(const Arrival& a, uint64_t off, uint8_t* dst, size_t n) override {
+            uint64_t vol = a.base + (off - a.start);
+            while (n > 0) {
+                ssize_t r = ::pread(fd, dst, n, static_cast<off_t>(vol));
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    ok = false;
+                    return false;
+                }
+                if (r == 0) {
+                    std::memset(dst, 0, n);
+                    return true;
+                }
+                dst += r;
+                n -= static_cast<size_t>(r);
+                vol += static_cast<uint64_t>(r);
+            }
+            return true;
         }
+    } store(fd);
+
+    std::map<uint64_t, FirstArrival> idx;
+    std::set<uint64_t> conflicted;
+    ByteSource src(fd);
+    const uint8_t* p = nullptr;
+    bool io_error = false;
+    while (true) {
+        if (!src.peek(40, &p)) break;
+        uint64_t off = src.pos();
+        Header h;
+        if (!parse_fixed_header(p, &h)) {
+            src.advance(1);
+            continue;
+        }
+        size_t frame_need = 40 + static_cast<size_t>(h.payload_len);
+        if (!src.peek(frame_need, &p)) {
+            src.advance(1);
+            continue;
+        }
+        const uint8_t* payload = p + 40;
+        if (crc32_ieee(payload, h.payload_len) != h.payload_crc) {
+            src.advance(1);
+            continue;
+        }
+        std::printf("{\"offset\":%llu,\"type\":\"%s\",\"record_id\":%llu,\"seq\":%llu,"
+                    "\"payload_len\":%u",
+                    static_cast<unsigned long long>(off),
+                    h.type == kTypeFrag ? "frag" : h.type == kTypeEnd ? "end" : "abort",
+                    static_cast<unsigned long long>(h.record_id),
+                    static_cast<unsigned long long>(h.seq), h.payload_len);
+        if (h.type == kTypeFrag && h.payload_len > 0 && seekable &&
+            conflicted.find(h.record_id) == conflicted.end()) {
+            // Only the *first* conflicting fragment of a record is located;
+            // once a record has disagreed, later fragments cannot change the
+            // earliest disagreement already reported.
+            FirstArrival& fa = idx[h.record_id];
+            Conflict conflict;
+            MergeResult mr = fa.merge(h.seq, h.payload_len, off + 40, payload, store, &conflict);
+            if (mr == MergeResult::kConflict) {
+                conflicted.insert(h.record_id);
+                std::printf(",\"conflict\":true,");
+                std::fputs(conflict_fields(conflict).c_str(), stdout);
+            } else if (mr == MergeResult::kIoError) {
+                io_error = true;
+            }
+        }
+        std::printf("}\n");
+        size_t pad = frame_pad(h.payload_len);
+        src.advance(frame_need);
+        if (pad != 0) src.advance(pad);
     }
-    (void)offset;
+    ::close(fd);
+    (void)io_error;
     return 0;
 }
 

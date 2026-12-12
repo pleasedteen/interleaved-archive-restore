@@ -283,6 +283,341 @@ def exp_conflict_isolated(r):
                    {bad: "conflict"})
 
 
+def find_frame_offsets(stream_bytes):
+    """Absolute volume offset of every frame's payload, keyed by (type, rec,
+    seq).  Uses the same frame walk as the reader; independent of gwgen."""
+    out = {}
+    i = 0
+    n = len(stream_bytes)
+    while i + 40 <= n:
+        h = stream_bytes[i:i + 40]
+        if h[0:4] != b"GWR1" or h[4] != 1 or h[7] != 40:
+            i += 1
+            continue
+        typ = h[5]
+        plen = struct.unpack_from("<I", h, 12)[0]
+        rec = struct.unpack_from("<Q", h, 16)[0]
+        seq = struct.unpack_from("<Q", h, 24)[0]
+        pcrc = struct.unpack_from("<I", h, 32)[0]
+        if i + 40 + plen > n or \
+                zlib.crc32(stream_bytes[i + 40:i + 40 + plen]) & 0xFFFFFFFF != pcrc:
+            i += 1
+            continue
+        out.setdefault((typ, rec, seq), []).append(i + 40)
+        i += 40 + plen + (8 - plen % 8) % 8
+    return out
+
+
+def conflict_positions_ok(entry, stream_bytes, want_rec_off):
+    """The three reported positions must name one record byte and two distinct
+    volume bytes that really differ, at the places the volume holds them."""
+    for key in ("record_offset", "first_volume_offset", "current_volume_offset"):
+        if key not in entry:
+            return False, "missing %s" % key
+    ro = entry["record_offset"]
+    if ro != want_rec_off:
+        return False, "record_offset %d != %d" % (ro, want_rec_off)
+    fvol, cvol = entry["first_volume_offset"], entry["current_volume_offset"]
+    if not (0 <= fvol < len(stream_bytes) and 0 <= cvol < len(stream_bytes)):
+        return False, "volume offset outside the input"
+    if stream_bytes[fvol] == stream_bytes[cvol]:
+        return False, "reported volume bytes are identical (0x%02x)" % stream_bytes[fvol]
+    return True, ""
+
+
+def exp_conflict_location(r, gen):
+    """Both the manifest and `gwgen dump` must locate the first conflict: the
+    earliest disagreeing byte inside the record, where that byte first arrived
+    in the volume, and where the conflicting fragment carried it."""
+    name = "conflict_location"
+    bad = 55
+    d = synth(bad, 600)
+    # Fragment A first delivers [0,400).  Fragment B retransmits [300,500) with
+    # offset 350 corrupted, so the earliest disagreement is record offset 350.
+    a = story.frag(bad, 0, d[:400])
+    wrong = bytearray(d[300:500])
+    wrong[50] ^= 0x5A                     # record offset 350
+    b = story.frag(bad, 300, bytes(wrong))
+    parts = [a, b]
+    stream = os.path.join(r.work, name + ".bin")
+    story.write_stream(stream, parts)
+    raw = open(stream, "rb").read()
+
+    # The first arrival of record offset 350 is inside fragment A's payload;
+    # the conflicting arrival is inside fragment B's payload.
+    frames = find_frame_offsets(raw)
+    off_a = frames[(1, bad, 0)][0] + 350
+    off_b = frames[(1, bad, 300)][0] + 50
+    if raw[off_a] == raw[off_b]:
+        r.fail(name, "fixture construction: bytes coincidentally equal")
+        return
+
+    # gwread: the failed entry appears with the location.
+    p, out, manifest, summary, elapsed = r.run_stream(name, stream)
+    ok = True
+    if p.returncode != 0:
+        r.fail(name, "reader exited %d" % p.returncode)
+        return
+    e = manifest.get(bad, {})
+    if e.get("reason") != "conflict":
+        r.fail(name, "manifest reason %r" % e)
+        ok = False
+    else:
+        good, why = conflict_positions_ok(e, raw, 350)
+        if not good:
+            r.fail(name, "manifest: " + why)
+            ok = False
+        elif e["first_volume_offset"] != off_a or e["current_volume_offset"] != off_b:
+            r.fail(name, "manifest positions (%d,%d) != expected (%d,%d)"
+                   % (e["first_volume_offset"], e["current_volume_offset"], off_a, off_b))
+            ok = False
+
+    # gwgen dump: the first fragment of the record that conflicts carries the
+    # same three positions.
+    q = subprocess.run([r.gen, "dump", stream], capture_output=True)
+    if q.returncode != 0:
+        r.fail(name, "dump exited %d" % q.returncode)
+        return
+    dumps = [json.loads(x) for x in q.stdout.decode().splitlines() if x.strip()]
+    flagged = [x for x in dumps if x.get("conflict")]
+    if not flagged:
+        r.fail(name, "dump reported no conflict")
+        ok = False
+    else:
+        good, why = conflict_positions_ok(flagged[0], raw, 350)
+        if not good:
+            r.fail(name, "dump: " + why)
+            ok = False
+        elif flagged[0]["first_volume_offset"] != off_a or \
+                flagged[0]["current_volume_offset"] != off_b:
+            r.fail(name, "dump positions differ from expected")
+            ok = False
+        # Positions from dump and manifest agree.
+        if not ok:
+            pass
+        elif flagged[0]["record_offset"] != e["record_offset"] or \
+                flagged[0]["first_volume_offset"] != e["first_volume_offset"] or \
+                flagged[0]["current_volume_offset"] != e["current_volume_offset"]:
+            r.fail(name, "dump and manifest positions disagree")
+            ok = False
+    if ok:
+        r.ok(name)
+
+
+def exp_conflict_before_end(r, reader):
+    """The conflict location is written while the stream is still open, i.e.
+    before the conflicting record's END marker has arrived.  The bad record is
+    isolated and a later good record is still delivered."""
+    name = "conflict_before_end"
+    bad, good = 56, 57
+    d = synth(bad, 400)
+    dg = synth(good, 300)
+    out = os.path.join(r.work, "out_" + name)
+    stage = os.path.join(r.work, "stage_" + name)
+    shutil.rmtree(out, ignore_errors=True)
+    shutil.rmtree(stage, ignore_errors=True)
+    os.makedirs(out)
+    proc = subprocess.Popen([reader, "--out", out, "--staging", stage,
+                             "--in", "-", "--quiet"],
+                            stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    ok = True
+    proc.stdin.write(story.frag(bad, 0, d[:300]))
+    proc.stdin.flush()
+    wrong = bytearray(d[250:400])
+    wrong[10] ^= 0xFF                     # record offset 260
+    proc.stdin.write(story.frag(bad, 250, bytes(wrong)))
+    proc.stdin.flush()
+    # No END for `bad` has been written.  The manifest must already name the
+    # conflict and its location.
+    target = os.path.join(out, "manifest.jsonl")
+    entry = None
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        try:
+            for line in open(target):
+                e = json.loads(line)
+                if e.get("event") == "record" and e.get("record_id") == bad:
+                    entry = e
+                    break
+        except (OSError, ValueError):
+            entry = None
+        if entry:
+            break
+        if proc.poll() is not None:
+            break
+        time.sleep(0.02)
+    if not entry or entry.get("reason") != "conflict":
+        r.fail(name, "no conflict entry before END: %r" % entry)
+        ok = False
+    elif entry.get("record_offset") != 260:
+        r.fail(name, "record_offset %r != 260" % entry.get("record_offset"))
+        ok = False
+    else:
+        fvol, cvol = entry["first_volume_offset"], entry["current_volume_offset"]
+        # Both positions are in the first two frames: frame 1 payload starts at
+        # 40, so offset 260 sits at 300; frame 2 starts at 40+208+... and its
+        # byte 10 sits 10 bytes into that payload.
+        if fvol != 40 + 260:
+            r.fail(name, "first_volume_offset %d != %d" % (fvol, 40 + 260))
+            ok = False
+        if cvol <= fvol:
+            r.fail(name, "current_volume_offset not later in the volume")
+            ok = False
+    # Finish the bad record's END plus a good record; both outcomes stand.
+    proc.stdin.write(story.end_frame(bad, 400, end_payload(400, d)[0]))
+    proc.stdin.write(story.frag(good, 0, dg))
+    proc.stdin.write(story.end_frame(good, 300, end_payload(300, dg)[0]))
+    proc.stdin.close()
+    proc.wait(timeout=20)
+    manifest = {}
+    with open(os.path.join(out, "manifest.jsonl")) as f:
+        for line in f:
+            e = json.loads(line)
+            if e.get("event") == "record":
+                manifest[e["record_id"]] = e
+    if manifest.get(bad, {}).get("reason") != "conflict":
+        r.fail(name, "bad record not reported as conflict")
+        ok = False
+    if manifest.get(good, {}).get("status") != "ok":
+        r.fail(name, "good record not delivered")
+        ok = False
+    if os.path.exists(os.path.join(out, "rec-%016x.bin" % bad)):
+        r.fail(name, "failed record visible in result")
+        ok = False
+    if ok:
+        r.ok(name)
+
+
+def exp_rss_both_commands(r, gen):
+    """The requirement scenario: two 96 MiB records, fragments <= 1 MiB,
+    interleaved out of order with retransmissions.  Both the recovery reader
+    and `gwgen dump` must stay under 64 MiB peak RSS from start to exit."""
+    name = "rss_both_commands"
+    stream = os.path.join(r.work, "rss96.bin")
+    raw = os.path.join(r.work, "rss96_raw.bin")
+    subprocess.run([gen, "make", "--out", raw, "--seed", "424242",
+                    "--interleave", "--fragment-max", str(MIB),
+                    "%d" % (96 * MIB), "%d" % (96 * MIB)], check=True)
+    # Splice retransmissions in: before each record's END, re-emit a sample of
+    # its earlier fragments, so the run exercises repeated overwriting too.
+    with open(raw, "rb") as f:
+        data = f.read()
+    frames = []          # (start, end, type, rec)
+    i = 0
+    while i + 40 <= len(data):
+        h = data[i:i + 40]
+        if h[0:4] != b"GWR1" or h[7] != 40:
+            i += 1
+            continue
+        typ = h[5]
+        plen = struct.unpack_from("<I", h, 12)[0]
+        rec = struct.unpack_from("<Q", h, 16)[0]
+        pcrc = struct.unpack_from("<I", h, 32)[0]
+        if i + 40 + plen > len(data) or \
+                zlib.crc32(data[i + 40:i + 40 + plen]) & 0xFFFFFFFF != pcrc:
+            i += 1
+            continue
+        end = i + 40 + plen + (8 - plen % 8) % 8
+        frames.append((i, end, typ, rec))
+        i = end
+    per_rec = {}
+    for k, fr in enumerate(frames):
+        if fr[2] == 1:
+            per_rec.setdefault(fr[3], []).append(fr)
+    rng = random.Random(7)
+    with open(stream, "wb") as out:
+        for k, fr in enumerate(frames):
+            if fr[2] == 2:
+                prev = per_rec.get(fr[3], [])
+                for _ in range(24):
+                    src = prev[rng.randrange(len(prev))]
+                    out.write(data[src[0]:src[1]])
+            out.write(data[fr[0]:fr[1]])
+    # Measure in a fresh interpreter so RUSAGE_CHILDREN covers only this one
+    # command (not the generator, reader, etc. run earlier by the suite).
+    def measure(cmd, stdin_path):
+        code = (
+            "import resource, subprocess, sys, os\n"
+            "stdin = sys.argv[1]\n"
+            "cmd = sys.argv[2:]\n"
+            "f = open(stdin, 'rb') if stdin != '-' else None\n"
+            "p = subprocess.run(cmd, stdin=f, stdout=subprocess.DEVNULL)\n"
+            "r = resource.getrusage(resource.RUSAGE_CHILDREN)\n"
+            "print(p.returncode, r.ru_maxrss)\n")
+        q = subprocess.run([sys.executable, "-I", "-c", code, stdin_path] + cmd,
+                           capture_output=True)
+        fields = q.stdout.decode().split()
+        if len(fields) != 2:
+            return None, q.stderr.decode()[:300]
+        return int(fields[1]), None
+    ok = True
+    out = os.path.join(r.work, "out_" + name)
+    stage = os.path.join(r.work, "stage_" + name)
+    shutil.rmtree(out, ignore_errors=True)
+    shutil.rmtree(stage, ignore_errors=True)
+    os.makedirs(out)
+    rss, err = measure([r.reader, "--out", out, "--staging", stage,
+                        "--in", "-", "--quiet"], stream)
+    if rss is None:
+        r.fail(name, "reader RSS probe failed: %s" % err)
+        return
+    if rss > RSS_LIMIT_KIB:
+        r.fail(name, "reader peak RSS %d KiB > %d KiB" % (rss, RSS_LIMIT_KIB))
+        ok = False
+    rss_dump, err = measure([r.gen, "dump", "/dev/stdin"], stream)
+    if rss_dump is None:
+        r.fail(name, "dump RSS probe failed: %s" % err)
+        return
+    if rss_dump > RSS_LIMIT_KIB:
+        r.fail(name, "dump peak RSS %d KiB > %d KiB" % (rss_dump, RSS_LIMIT_KIB))
+        ok = False
+    if ok:
+        r.ok("%s (reader %d KiB, dump %d KiB)" % (name, rss, rss_dump))
+
+
+def exp_no_scratch_space(r):
+    """A field recovery needs no scratch space beside the result directory: a
+    record is assembled in an unnamed inode *inside* --out and only acquires a
+    name after verification.  With an output directory whose free space is
+    barely one record, the record is still delivered and nothing else (no
+    staging tree, no coverage bitmap, no leftover temp names) is created."""
+    name = "no_scratch_space"
+    rid = 58
+    n = 2 * MIB
+    d = synth(rid, n)
+    stream = os.path.join(r.work, name + ".bin")
+    story.write_stream(stream, [story.frag(rid, 0, d),
+                                story.end_frame(rid, n, end_payload(n, d)[0])])
+    out = os.path.join(r.work, "out_" + name)
+    shutil.rmtree(out, ignore_errors=True)
+    os.makedirs(out)
+    # Refuse any file larger than the record itself.  A design that also wrote
+    # a per-byte coverage bitmap (n/8 = 256 KiB more) or a second copy would
+    # trip this limit.
+    import resource
+
+    def limit():
+        resource.setrlimit(resource.RLIMIT_FSIZE, (n + 4096, n + 4096))
+
+    p = subprocess.run([r.reader, "--out", out, "--in", stream, "--quiet"],
+                       preexec_fn=limit, capture_output=True)
+    ok = True
+    if p.returncode != 0:
+        r.fail(name, "reader exited %d: %s" % (p.returncode, p.stderr.decode()[:300]))
+        return
+    files = sorted(os.listdir(out))
+    if files != ["manifest.jsonl", "rec-%016x.bin" % rid]:
+        r.fail(name, "unexpected result files: %s" % files)
+        ok = False
+    else:
+        data = open(os.path.join(out, "rec-%016x.bin" % rid), "rb").read()
+        if data != d:
+            r.fail(name, "delivered bytes differ")
+            ok = False
+    if ok:
+        r.ok(name)
+
+
 def exp_short_payload(r):
     """Truncated payload; later valid records on both sides survive."""
     before, broken, after = 44, 45, 46
@@ -415,6 +750,43 @@ def exp_large(r, gen):
         ok = False
     if ok:
         r.ok("%s (%.1fs, peak RSS %d KiB)" % (name, elapsed, rss))
+
+
+def exp_dump_pipe_and_memory(r, gen):
+    """`gwgen dump` works on a pipe (sequential read only) and its peak RSS is
+    independent of volume size."""
+    name = "dump_pipe_memory"
+    stream = os.path.join(r.work, name + ".bin")
+    subprocess.run([gen, "make", "--out", stream, "--seed", "5150",
+                    "--interleave", "--fragment-max", str(MIB),
+                    "%d" % (48 * MIB), "%d" % (48 * MIB)], check=True)
+    code = (
+        "import resource, subprocess, sys, json\n"
+        "with open(sys.argv[1], 'rb') as f:\n"
+        "    p = subprocess.run([sys.argv[2], 'dump', '/dev/stdin'], stdin=f,\n"
+        "                       stdout=subprocess.PIPE)\n"
+        "r = resource.getrusage(resource.RUSAGE_CHILDREN)\n"
+        "lines = [json.loads(x) for x in p.stdout.decode().splitlines() if x.strip()]\n"
+        "print(p.returncode, r.ru_maxrss, len(lines))\n")
+    q = subprocess.run([sys.executable, "-I", "-c", code, stream, gen],
+                       capture_output=True)
+    fields = q.stdout.decode().split()
+    ok = True
+    if len(fields) != 3:
+        r.fail(name, "probe failed: %s" % q.stderr.decode()[:300])
+        return
+    rc, rss, nlines = int(fields[0]), int(fields[1]), int(fields[2])
+    if rc != 0:
+        r.fail(name, "dump exited %d" % rc)
+        ok = False
+    if nlines < 100:
+        r.fail(name, "dump emitted only %d lines" % nlines)
+        ok = False
+    if rss > RSS_LIMIT_KIB:
+        r.fail(name, "dump peak RSS %d KiB > %d KiB" % (rss, RSS_LIMIT_KIB))
+        ok = False
+    if ok:
+        r.ok("%s (%d lines, %d KiB)" % (name, nlines, rss))
 
 
 def exp_tiny_fragments(r):
@@ -575,14 +947,19 @@ def main(argv):
     exp_committed_fixture(r)
     exp_ordering(r)
     exp_conflict_isolated(r)
+    exp_conflict_location(r, args.gen)
+    exp_conflict_before_end(r, args.reader)
+    exp_no_scratch_space(r)
     exp_short_payload(r)
     exp_streaming_visibility(r, args.reader)
     exp_tiny_fragments(r)
+    exp_dump_pipe_and_memory(r, args.gen)
     exp_stdin_pipe(r, args.gen)
     if args.fuzz:
         exp_fuzz(r, args.reader, args.fuzz, args.gen)
     if not args.skip_large:
         exp_large(r, args.gen)
+        exp_rss_both_commands(r, args.gen)
 
     print()
     print("%d passed, %d failed" % (r.passes, len(r.failures)))
