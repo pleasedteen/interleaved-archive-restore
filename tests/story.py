@@ -330,3 +330,65 @@ def main(argv):
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
+
+
+# ---------------------------------------------------------------------------
+# Frame-tail (padding) and recovery behaviours
+# ---------------------------------------------------------------------------
+
+def story_truncated_padding():
+    """The last frame's payload is complete but its padding was cut short.
+
+    Such a frame is not complete: gwread must not deliver its record, but it
+    also must not damage any other record, and a later complete record is
+    still delivered."""
+    a, b = 55, 56
+    d = content(a, 7)          # 7 bytes -> 1 byte of padding
+    good = content(b, 40)
+    frame = frag(a, 0, d)      # 40 + 7 + 1 = 48 bytes
+    parts = [
+        frame[:-1],            # drop the single padding byte
+        stream_frag(b, 0, 40, 0),
+        end(b, 40, good),
+    ]
+    return parts, {"deliver": {b: (40, good)},
+                   "fail": {a: "damaged_fragment"}}
+
+
+def story_frame_inside_payload():
+    """A fragment's payload legitimately contains a byte-identical, complete
+    GWR1 frame for another record.  The payload of record 60 must be read back
+    verbatim (the embedded frame is data, not a frame delimiter)."""
+    outer, inner = 60, 61
+    inner_data = content(inner, 16)
+    inner_frame = end(inner, 16, inner_data)
+    # Record 60's content is the raw bytes of that whole END frame.
+    payload = inner_frame
+    parts = [
+        frag(outer, 0, payload),
+        end(outer, len(payload), payload),
+    ]
+    return parts, {"deliver": {outer: (len(payload), payload)}, "fail": {}}
+
+
+def story_tail_then_complete():
+    """A record whose fragment tail never arrives must fail, while a second
+    record whose frames are all complete is delivered.  The truncated record's
+    header sits before the complete record so the reader must resynchronise
+    inside the truncated tail and still recover the later record."""
+    bad, good = 62, 63
+    d = content(bad, 100)
+    g = content(good, 300)
+    badhdr = hdr(1, bad, 0, 100, zlib.crc32(d) & 0xFFFFFFFF)
+    parts = [
+        badhdr + d[:64],              # declared 100, only 64 arrived
+        stream_frag(good, 0, 300, 0),
+        end(good, 300, g),
+    ]
+    return parts, {"deliver": {good: (300, g)},
+                   "fail": {bad: "damaged_fragment"}}
+
+
+STORIES["truncated_padding"] = story_truncated_padding
+STORIES["frame_inside_payload"] = story_frame_inside_payload
+STORIES["tail_then_complete"] = story_tail_then_complete

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Large streaming experiment: two 96 MiB records in flight, fragments of at
 # most 1 MiB interleaved, stream read sequentially through stdin.  Reports the
-# reader's peak resident set (must stay under 64 MiB) and checks the bytes of
+# reader's peak resident set (must stay under 8 MiB) and checks the bytes of
 # a record that closes mid-stream.
 set -eu
 cd "$(dirname "$0")/.."
@@ -28,16 +28,31 @@ reader, work = sys.argv[1], sys.argv[2]
 # Wait for the child only (RUSAGE_CHILDREN is per-process and would include
 # anything this script ran before the reader).
 t0 = time.time()
-# stdin, not a file argument: the reader must never seek or rewind.
+# stdin, not a file argument: the reader must never seek or rewind.  Sample
+# the child's own VmHWM from /proc: it is a kernel-maintained high-water mark
+# for the whole process lifetime, so a fork's shared pages cannot inflate it.
 with open(os.path.join(work, "stream.bin"), "rb") as f:
-    p = subprocess.run([reader, "--out", os.path.join(work, "out"),
-                        "--in", "-", "--quiet"], stdin=f, capture_output=True)
+    p = subprocess.Popen([reader, "--out", os.path.join(work, "out"),
+                          "--in", "-", "--quiet"], stdin=f,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+peak = 0
+status_path = "/proc/%d/status" % p.pid
+while p.poll() is None:
+    try:
+        with open(status_path) as st:
+            for line in st:
+                if line.startswith("VmHWM:"):
+                    peak = max(peak, int(line.split()[1]))
+                    break
+    except OSError:
+        pass
+    time.sleep(0.001)
+code = p.returncode
 dt = time.time() - t0
-ru = resource.getrusage(resource.RUSAGE_CHILDREN)
 print("exit: %d   elapsed: %.2fs   reader peak RSS: %d KiB (%.1f MiB)"
-      % (p.returncode, dt, ru.ru_maxrss, ru.ru_maxrss / 1024.0))
-if p.returncode != 0:
-    print(p.stderr.decode()[:500])
+      % (code, dt, peak, peak / 1024.0))
+if code != 0:
+    raise SystemExit("reader exited %d" % code)
 m = {}
 for line in open(os.path.join(work, "out", "manifest.jsonl")):
     e = json.loads(line)
@@ -54,7 +69,7 @@ if m.get(3, {}).get("status") == "ok":
     want = open(os.path.join(work, "rec3.orig"), "rb").read()
     print("record 3 bytes identical to original:", hashlib.sha256(got).digest()
           == hashlib.sha256(want).digest())
-assert ru.ru_maxrss < 64 * 1024, "RSS over 64 MiB"
-print("PASS: peak RSS under 64 MiB")
+assert peak < 8 * 1024, "RSS over 8 MiB"
+print("PASS: peak RSS under 8 MiB")
 PY
 echo "artifacts: $WORK"

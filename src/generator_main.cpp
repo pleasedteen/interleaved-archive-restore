@@ -20,8 +20,10 @@
 //   gwgen abort --out FILE --id N [--text S]
 //       Appends an ABORT frame.
 //
-//   gwgen dump FILE
-//       Prints one JSON line per frame, for debugging.
+//   gwgen dump FILE|-
+//       Prints one JSON line per valid frame as it is read, for debugging a
+//       stream that may still be growing.  A frame whose payload and trailing
+//       padding are not both present is not listed.
 //
 //   gwgen selftest
 //       Checks that fragment payloads are exact slices of the whole-record
@@ -41,6 +43,7 @@
 
 #include "crc32.hpp"
 #include "sha256.hpp"
+#include "stream_source.hpp"
 #include "wire.hpp"
 
 using namespace gw;
@@ -500,38 +503,132 @@ int cmd_abort(int argc, char** argv) {
     return 0;
 }
 
+// One dump line per valid frame.  `offset` is the byte offset of the frame
+// header in the stream.  Output is flushed per frame: the operator may be
+// following a stream that is still being written.
+static void dump_frame(uint64_t offset, const Header& h) {
+    std::printf("{\"offset\":%llu,\"type\":\"%s\",\"record_id\":%llu,\"seq\":%llu,"
+                "\"payload_len\":%u}\n",
+                static_cast<unsigned long long>(offset),
+                h.type == kTypeFrag ? "frag" : h.type == kTypeEnd ? "end" : "abort",
+                static_cast<unsigned long long>(h.record_id),
+                static_cast<unsigned long long>(h.seq), h.payload_len);
+    std::fflush(stdout);
+}
+
 int cmd_dump(int argc, char** argv) {
+    // Dump is the operator's view of the stream, including while the input is
+    // still being written.  It reads strictly sequentially with a bounded
+    // window and never holds a whole frame: payloads larger than the window
+    // are streamed through a fixed scratch buffer.  A frame is listed only
+    // once its complete payload and its trailing zero padding have arrived,
+    // so a frame whose tail has not been written yet is not reported as a
+    // valid frame.
     if (argc < 1) return 2;
-    FILE* f = std::fopen(argv[0], "rb");
-    if (!f) {
-        std::perror(argv[0]);
+    const char* path = argv[0];
+    int fd = (path[0] == '-' && path[1] == '\0') ? 0 : ::open(path, O_RDONLY);
+    if (fd < 0) {
+        std::perror(path);
         return 2;
     }
-    std::vector<uint8_t> buf;
-    int c;
-    uint64_t offset = 0;
-    while ((c = std::fgetc(f)) != EOF) buf.push_back(static_cast<uint8_t>(c));
-    std::fclose(f);
-    size_t i = 0;
-    while (i + 40 <= buf.size()) {
-        Header h;
-        if (parse_fixed_header(buf.data() + i, &h) &&
-            i + 40 + h.payload_len <= buf.size() &&
-            crc32_ieee(buf.data() + i + 40, h.payload_len) == h.payload_crc) {
-            std::printf("{\"offset\":%llu,\"type\":\"%s\",\"record_id\":%llu,\"seq\":%llu,"
-                        "\"payload_len\":%u}\n",
-                        static_cast<unsigned long long>(i),
-                        h.type == kTypeFrag ? "frag" : h.type == kTypeEnd ? "end" : "abort",
-                        static_cast<unsigned long long>(h.record_id),
-                        static_cast<unsigned long long>(h.seq), h.payload_len);
-            size_t next = i + 40 + h.payload_len + frame_pad(h.payload_len);
-            i = next > i ? next : i + 1;
-            offset = i;
-        } else {
-            ++i;
+    gw::ByteSource src(fd, gw::kInputWindow);
+    std::vector<uint8_t> scratch(gw::kInputWindow);
+    uint64_t pos = 0;  // stream offset of the byte at src's current position
+    const uint8_t* p = nullptr;
+    while (true) {
+        if (!src.peek(kHeaderLen, &p)) {
+            if (src.err()) {
+                std::fprintf(stderr, "gwgen dump: read error: %s\n", std::strerror(errno));
+                if (fd != 0) ::close(fd);
+                return 2;
+            }
+            break;
         }
+        Header h;
+        if (!parse_fixed_header(p, &h)) {
+            src.advance(1);
+            ++pos;
+            continue;
+        }
+        size_t frame_need = frame_total(h.payload_len);
+        if (frame_need <= gw::kInputWindow) {
+            // Frame (including padding) fits in the window.  Peeking the whole
+            // frame also guarantees the padding is present.
+            const uint8_t* q = nullptr;
+            if (!src.peek(frame_need, &q)) {
+                if (src.err()) {
+                    std::fprintf(stderr, "gwgen dump: read error: %s\n", std::strerror(errno));
+                    if (fd != 0) ::close(fd);
+                    return 2;
+                }
+                break;  // incomplete tail: not a valid frame yet
+            }
+            if (crc32_ieee(q + kHeaderLen, h.payload_len) != h.payload_crc ||
+                !pad_is_zero(q + kHeaderLen + h.payload_len,
+                             frame_pad(h.payload_len))) {
+                src.advance(1);
+                ++pos;
+                continue;
+            }
+            dump_frame(pos, h);
+            src.advance(frame_need);
+            pos += frame_need;
+            continue;
+        }
+        // Large frame: stream payload and padding through the scratch buffer.
+        // If anything is missing, stop without emitting the frame (or advance
+        // past it): the tail may simply not have been written yet.
+        uint64_t frame_start = pos;
+        src.advance(kHeaderLen);
+        pos += kHeaderLen;
+        Crc32Stream crc;
+        uint64_t left = h.payload_len;
+        bool short_ = false;
+        bool io_bad = false;
+        while (left > 0) {
+            size_t take = static_cast<size_t>(std::min<uint64_t>(left, scratch.size()));
+            if (!src.read_exact(scratch.data(), take, &short_)) {
+                io_bad = src.err();
+                break;
+            }
+            crc.update(scratch.data(), take);
+            pos += take;
+            left -= take;
+        }
+        if (!short_ && !io_bad && crc.final() != h.payload_crc) {
+            // Damaged large frame: resume the scan one byte into it.  The
+            // window has already moved past the header, so this is a best
+            // effort resynchronisation; report and continue.
+            std::fprintf(stderr, "gwgen dump: damaged frame near offset %llu\n",
+                         static_cast<unsigned long long>(frame_start));
+            continue;
+        }
+        if (short_ || io_bad) {
+            if (io_bad) {
+                std::fprintf(stderr, "gwgen dump: read error: %s\n", std::strerror(errno));
+                if (fd != 0) ::close(fd);
+                return 2;
+            }
+            break;
+        }
+        size_t pad = frame_pad(h.payload_len);
+        if (pad != 0 && !src.read_exact(scratch.data(), pad, &short_)) {
+            if (src.err()) {
+                std::fprintf(stderr, "gwgen dump: read error: %s\n", std::strerror(errno));
+                if (fd != 0) ::close(fd);
+                return 2;
+            }
+            break;  // padding not complete yet
+        }
+        if (pad != 0 && !pad_is_zero(scratch.data(), pad)) {
+            std::fprintf(stderr, "gwgen dump: frame at offset %llu has non-zero padding\n",
+                         static_cast<unsigned long long>(frame_start));
+            continue;
+        }
+        pos += pad;
+        dump_frame(frame_start, h);
     }
-    (void)offset;
+    if (fd != 0) ::close(fd);
     return 0;
 }
 

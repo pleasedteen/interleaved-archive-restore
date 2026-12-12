@@ -98,4 +98,18 @@ inline size_t frame_pad(uint32_t payload_len) {
     return (kFramePad - (static_cast<size_t>(payload_len) & (kFramePad - 1))) & (kFramePad - 1);
 }
 
+// True iff the `n` trailing bytes are the zero padding a frame must carry.
+inline bool pad_is_zero(const uint8_t* p, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        if (p[i] != 0) return false;
+    return true;
+}
+
+// Byte offset just past a complete frame whose payload is `payload_len`
+// bytes: header + payload + zero padding to the next 8-byte boundary.
+inline size_t frame_total(uint32_t payload_len) {
+    return static_cast<size_t>(kHeaderLen) + static_cast<size_t>(payload_len) +
+           frame_pad(payload_len);
+}
+
 }  // namespace gw

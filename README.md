@@ -61,6 +61,15 @@ frames that are damaged.  In particular a fragment whose payload is shorter
 than its declared length costs only that record (which is reported as failed);
 every later record in the stream is still delivered.
 
+A frame is valid only when it is complete: its payload and the trailing zero
+padding that carries it to the next 8-byte boundary must both be present.
+Neither tool accepts a frame whose tail has not arrived.  This matters while
+the input is still open (`gwgen dump` and `gwread` reading a growing file or
+pipe): a frame that is still being written is not listed and cannot commit a
+record, while a frame whose payload stops short of its declared length plus
+padding fails only the record it names — later complete records are still
+delivered.
+
 2. What the reader guarantees
 -----------------------------
 
@@ -78,11 +87,15 @@ every later record in the stream is still delivered.
     without an END all produce a manifest entry naming the record id and the
     reason.  No content of a failed record is visible in the public result.
   * Bounded memory.  The resident set of the reader is independent of
-    record size, fragment size, and fragment count: one input window
-    (8 MiB + 64 KiB), one 1 MiB hashing buffer, and 320 KiB of merge
-    buffers.  Requirement scenario (two 96 MiB records in flight, fragments
-    of at most 1 MiB interleaved, read through stdin) runs at ~6 MiB peak
-    resident (the hard ceiling is 64 MiB; see `make bench`).
+    record size, fragment size, and fragment count: one 256 KiB input
+    window, a 256 KiB verify buffer, and 64 KiB of spill/merge buffers.
+    Payloads (and trailing padding) larger than the input window are streamed
+    through those fixed buffers rather than buffered whole, spilling to
+    staging while the payload CRC is computed, so a frame of up to 8 MiB
+    never has to be resident.  Peak resident set of a run stays under 8 MiB,
+    including when frames of near-maximum payload are processed back to back
+    (see `make bench` and the `rss_limit_8mib` experiment).  `gwgen dump`
+    reads with the same bounded window and has the same ceiling.
 
 3. Result directory
 -------------------
@@ -108,6 +121,9 @@ A run writes two kinds of files into the directory given by `--out`:
       {"event":"summary","records_ok":2,"records_failed":1,
        "frames_ok":57,"frames_damaged":0,"frames_ignored":1,
        "input_bytes":918273,"peak_rss_kib":6048}
+
+      `frames_ok` counts exactly the frames `gwgen dump` lists for the same
+      stream, so the two tools can be compared frame by frame.
 
       `reason` is one of:
         conflict              overlapping fragments disagree
@@ -171,8 +187,9 @@ Example (shell):
 ------------------------------
 
     make                 # builds build/gwread and build/gwgen
-    make test            # 22 experiments: stories, streaming visibility,
-                         # one-byte fragments, 96 MiB x 2 scenario
+    make test            # 28 experiments: stories, streaming visibility,
+                         # dump/delivery agreement, one-byte fragments,
+                         # the 8 MiB RSS ceiling, 96 MiB x 2 scenario
     make san             # same suite under ASan/UBSan plus 200 mutated streams
     make bench           # requirement scenario through stdin, prints peak RSS
 
@@ -188,10 +205,15 @@ offset), so a fixture's expected bytes can be recomputed independently:
     # results: rec-0000000000000003.bin + manifest.jsonl
     build/gwread --out results --in - < stream.bin   # same, via stdin
 
-`gwgen dump FILE` prints one JSON line per frame for inspection.  The
-individual frame emitters (`gwgen frag|end|abort`) are used by the fault-
-injection fixtures; `gwgen selftest` checks that fragment payloads are exact
-slices of the whole-record stream and that the END digest matches it.
+`gwgen dump FILE` (or `gwgen dump -` for stdin) prints one JSON line per
+valid frame for inspection.  It reads strictly sequentially with a bounded
+window, so it can be pointed at a stream that is still being written: frames
+that are not yet complete, padding included, are not printed.  Every frame it
+prints is a frame `gwread` accepts, so an operator can compare the dump frame
+list against the records in `manifest.jsonl`.  The individual frame emitters
+(`gwgen frag|end|abort`) are used by the fault-injection fixtures;
+`gwgen selftest` checks that fragment payloads are exact slices of the
+whole-record stream and that the END digest matches it.
 
 `tests/data/weave.bin` is a checked-in stream with three records in an
 adversarial delivery order, overlaps and retransmissions; its expected
@@ -203,6 +225,11 @@ semantics are pinned independently of the generator.
 
   * One frame payload: at most 8 MiB.  Records: at most 4 GiB
     (`--max-record-bytes` may lower the accepted ceiling).
+  * Resident set: at most 8 MiB for `gwread` and `gwgen dump`, including
+    while frames of near-maximum payload are processed sequentially.  Large
+    payloads are spilled to a private staging file while their CRC is
+    checked, then merged, so peak memory is independent of frame size.
+    (The `make san` build is exempt: ASan/UBSan shadow memory inflates RSS.)
   * Staging space: a record's assembled bytes plus 1 bit per record byte
     for exact coverage; both live on disk under `--staging` (default: a
     private directory beside `--out`).  The staging area is removed when the

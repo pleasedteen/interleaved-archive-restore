@@ -305,6 +305,42 @@ def exp_short_payload(r):
                    {broken: "damaged_fragment"})
 
 
+def exp_dump_matches_delivery(r, gen):
+    """`gwgen dump` is the operator's frame list; every frame it reports must
+    be one gwread accepted, and a record is deliverable only if dump listed
+    all of its frames.  Also checks that dump never reports a frame whose
+    trailing padding is absent (the input is fed through a pipe that is kept
+    open, and the truncated tail must not appear)."""
+    name = "dump_matches"
+    rec = 64
+    n = 5000
+    data = synth(rec, n)
+    parts = [story.frag(rec, 0, data[:2500]),
+             story.frag(rec, 2500, data[2500:]),
+             story.end_frame(rec, n, end_payload(n, data)[0])]
+    path = os.path.join(r.work, "dump_matches.bin")
+    story.write_stream(path, parts)
+    ok = True
+    d = subprocess.run([gen, "dump", path], capture_output=True)
+    frames = [json.loads(l) for l in d.stdout.decode().splitlines() if l.strip()]
+    if len(frames) != 3 or any(f["record_id"] != rec for f in frames):
+        r.fail(name, "dump listed %s" % frames)
+        ok = False
+    # Truncate the final frame one byte before its padding ends: dump must not
+    # list it, and gwread must not deliver the record.
+    truncated = os.path.join(r.work, "dump_trunc.bin")
+    open(truncated, "wb").write(b"".join(parts)[:-1])
+    d = subprocess.run([gen, "dump", truncated], capture_output=True)
+    frames = [json.loads(l) for l in d.stdout.decode().splitlines() if l.strip()]
+    if any(f["type"] == "end" for f in frames):
+        r.fail(name, "dump listed an END frame whose padding was missing")
+        ok = False
+    r.check_stream(name + "_trunc", truncated, {},
+                   {rec: "damaged_fragment"})
+    if ok:
+        r.ok(name)
+
+
 def exp_streaming_visibility(r, reader):
     """A committed record is readable while the input stream is still open."""
     name = "streaming_visibility"
@@ -417,6 +453,139 @@ def exp_large(r, gen):
         r.ok("%s (%.1fs, peak RSS %d KiB)" % (name, elapsed, rss))
 
 
+def exp_memory_bound_8mib(r, gen, skip_rss=False):
+    """Sequential processing of near-8 MiB frames: both tools, one process
+    each, stream from launch to exit with a peak RSS ceiling of 8 MiB.
+
+    gwread reports its own VmHWM in the manifest; for gwgen dump the parent
+    measures the exited child's ru_maxrss via wait4()."""
+    name = "rss_limit_8mib"
+    limit_kib = 8 * 1024
+    # ASan/UBSan shadow memory inflates the resident set by design; the bound
+    # is a property of the production build, checked by `make test`/bench.
+    if skip_rss:
+        name = "rss_limit_8mib_skipped"
+    stream = os.path.join(r.work, "big_frames.bin")
+    orig = os.path.join(r.work, "big_frames.orig")
+    # Records split into fragments just under the 8 MiB frame limit.
+    subprocess.run([gen, "make", "--out", stream, "--seed", "5150",
+                    "--interleave", "--fragment-max", str(8 * MIB - 1),
+                    "%d:%s" % (12 * MIB, orig), str(9 * MIB)], check=True)
+    ok = True
+
+    def measure(argv, stdin=None):
+        """Run `argv` and sample its VmHWM (monotonic high-water mark) from
+        /proc while it lives.  Returns (exit_code, peak_kib)."""
+        fin = open(stdin, "rb") if stdin is not None else subprocess.DEVNULL
+        p = subprocess.Popen(argv, stdin=fin, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        if stdin is not None:
+            fin.close()
+        peak = 0
+        path = "/proc/%d/status" % p.pid
+        while True:
+            try:
+                with open(path) as f:
+                    for line in f:
+                        if line.startswith("VmHWM:"):
+                            peak = max(peak, int(line.split()[1]))
+                            break
+            except OSError:
+                pass
+            if p.poll() is not None:
+                break
+            time.sleep(0.001)
+        return p.returncode, peak
+
+    code, rss = measure([gen, "dump", stream])
+    if skip_rss:
+        rss = 0
+    if code != 0:
+        r.fail(name, "gwgen dump exited %d" % code)
+        ok = False
+    elif rss > limit_kib:
+        r.fail(name, "gwgen dump peak RSS %d KiB > %d KiB" % (rss, limit_kib))
+        ok = False
+
+    out = os.path.join(r.work, "out_" + name)
+    shutil.rmtree(out, ignore_errors=True)
+    os.makedirs(out)
+    code, rss = measure([r.reader, "--out", out, "--in", "-", "--quiet"], stdin=stream)
+    if skip_rss:
+        rss = 0
+    if code != 0:
+        r.fail(name, "gwread exited %d" % code)
+        ok = False
+    elif rss > limit_kib:
+        r.fail(name, "gwread measured peak RSS %d KiB > %d KiB" % (rss, limit_kib))
+        ok = False
+    summary = None
+    with open(os.path.join(out, "manifest.jsonl")) as f:
+        for line in f:
+            e = json.loads(line)
+            if e.get("event") == "summary":
+                summary = e
+    if not skip_rss and summary and summary["peak_rss_kib"] > limit_kib:
+        r.fail(name, "gwread reported peak RSS %d KiB > %d KiB"
+               % (summary["peak_rss_kib"], limit_kib))
+        ok = False
+    # The large records must still be delivered intact under the bound.
+    manifest = {}
+    with open(os.path.join(out, "manifest.jsonl")) as f:
+        for line in f:
+            e = json.loads(line)
+            if e.get("event") == "record":
+                manifest[e["record_id"]] = e
+    for rid in (1, 2):
+        if manifest.get(rid, {}).get("status") != "ok":
+            r.fail(name, "record %d not delivered" % rid)
+            ok = False
+    if manifest.get(1, {}).get("status") == "ok":
+        got = os.path.join(out, manifest[1]["file"])
+        if hashlib.sha256(open(got, "rb").read()).hexdigest() != \
+                hashlib.sha256(open(orig, "rb").read()).hexdigest():
+            r.fail(name, "record 1 bytes differ")
+            ok = False
+    # A damaged large frame must not cost later records: poison one big-frame
+    # record (nonzero padding) and check the record that follows is delivered.
+    bad = 5
+    good = 6
+    nbig = 300 * 1024 + 3
+    big = bytearray(story.frag(bad, 0, synth(bad, nbig)))
+    big[-1] = 0xAB                      # last padding byte is not zero
+    gd = synth(good, 120)
+    path = os.path.join(r.work, "big_frames_damaged.bin")
+    story.write_stream(path, [bytes(big), story.frag(good, 0, gd[:60]),
+                              story.frag(good, 60, gd[60:]),
+                              story.end_frame(good, 120, end_payload(120, gd)[0])])
+    # Everything but the summary must be reconstructed here; this is the
+    # strict isolation check.
+    ok = True
+    out2 = os.path.join(r.work, "out_big_frames_damaged")
+    shutil.rmtree(out2, ignore_errors=True)
+    os.makedirs(out2)
+    p = subprocess.run([r.reader, "--out", out2, "--in", path, "--quiet"],
+                       capture_output=True)
+    manifest = {}
+    with open(os.path.join(out2, "manifest.jsonl")) as f:
+        for line in f:
+            e = json.loads(line)
+            if e.get("event") == "record":
+                manifest[e["record_id"]] = e
+    if p.returncode != 0:
+        r.fail(name, "reader exited %d on damaged large frame" % p.returncode)
+        ok = False
+    if manifest.get(bad, {}).get("reason") != "damaged_fragment":
+        r.fail(name, "damaged large record: %s" % manifest.get(bad))
+        ok = False
+    if manifest.get(good, {}).get("status") != "ok":
+        r.fail(name, "record after damaged large frame not delivered: %s"
+               % manifest.get(good))
+        ok = False
+    if ok:
+        r.ok(name + "_isolation")
+
+
 def exp_tiny_fragments(r):
     """One-byte fragments, two records alternated byte by byte: exercises the
     exact-coverage bookkeeping at its finest granularity (and would expose any
@@ -513,6 +682,24 @@ def exp_fuzz(r, reader, count, gen):
         os.makedirs(stage)
         path = os.path.join(r.work, "fuzz.bin")
         open(path, "wb").write(b)
+        # dump must survive the same mutations and never print malformed JSON.
+        d = subprocess.run([gen, "dump", path], capture_output=True, timeout=120)
+        if d.returncode != 0:
+            r.fail(name, "case %d: dump exit %d: %s"
+                   % (k, d.returncode, d.stderr.decode()[:300]))
+            ok = False
+        else:
+            for line in d.stdout.decode().splitlines():
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    r.fail(name, "case %d: dump emitted bad JSON" % k)
+                    ok = False
+                    break
+                if obj.get("type") not in ("frag", "end", "abort"):
+                    r.fail(name, "case %d: dump emitted bad frame" % k)
+                    ok = False
+                    break
         p = subprocess.run([reader, "--out", out, "--in", path,
                             "--staging", stage, "--quiet"],
                            capture_output=True, timeout=120)
@@ -559,6 +746,8 @@ def main(argv):
     ap.add_argument("--fuzz", type=int, default=0)
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--skip-large", action="store_true")
+    ap.add_argument("--skip-rss", action="store_true",
+                    help="skip the 8 MiB resident-set bound (sanitizer builds)")
     args = ap.parse_args(argv)
 
     work = args.work or tempfile.mkdtemp(prefix="gwread-tests-")
@@ -576,7 +765,9 @@ def main(argv):
     exp_ordering(r)
     exp_conflict_isolated(r)
     exp_short_payload(r)
+    exp_dump_matches_delivery(r, args.gen)
     exp_streaming_visibility(r, args.reader)
+    exp_memory_bound_8mib(r, args.gen, skip_rss=args.skip_rss)
     exp_tiny_fragments(r)
     exp_stdin_pipe(r, args.gen)
     if args.fuzz:

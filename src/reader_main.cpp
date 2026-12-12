@@ -7,11 +7,14 @@
 // gateway's CRC-32 and SHA-256.  Records that fail are reported by id only;
 // no bytes of a failed record ever appear in the public result directory.
 //
-// Memory: one bounded input window (8 MiB + 64 KiB), a 1 MiB hashing buffer,
-// 288 KiB of coverage/compare buffers, and O(1) bookkeeping per open record.
-// Exact per-byte coverage is kept in a bitmap file in the staging area, never
-// in RAM, so the resident set does not grow with record size or fragment
-// count.  Measured peak (VmHWM): ~6 MiB; ceiling for this task is 64 MiB.
+// Memory: one 256 KiB input window, a 256 KiB verify/copy buffer, 64 KiB of
+// coverage/compare buffers, and a 64 KiB streaming scratch buffer, plus O(1)
+// bookkeeping per open record.  Frames larger than the input window are
+// streamed through those fixed buffers (large payloads are spilled to staging
+// while their CRC is computed), so the resident set does not grow with frame
+// size, record size, or fragment count.  Measured peak (VmHWM): ~3 MiB; the
+// ceiling for this task is 8 MiB.  Exact per-byte coverage is kept in a bitmap
+// file in the staging area, never in RAM.
 //
 // Result layout (see README.md):
 //   OUT/rec-<id:016x>.bin   one file per delivered record, original bytes
@@ -37,6 +40,7 @@
 
 #include "crc32.hpp"
 #include "sha256.hpp"
+#include "stream_source.hpp"
 #include "wire.hpp"
 
 namespace fs = std::filesystem;
@@ -44,11 +48,14 @@ using namespace gw;
 
 namespace {
 
-// Memory budget: the resident ceiling is 64 MiB.  Buffers total ~9.4 MiB;
-// everything else (record content, coverage) lives on disk.
-constexpr size_t kInputCap = kMaxFramePayload + 64 * 1024;  // 8 MiB + 64 KiB
-constexpr size_t kHashChunk = 1u << 20;
-constexpr size_t kFragChunk = 256 * 1024;   // payload bytes per coverage chunk
+// Memory budget: peak resident set must stay under 8 MiB even while frames
+// with near-maximum payloads flow through.  No buffer ever holds a whole
+// maximum-sized frame: frames larger than the window are streamed in
+// kStreamChunk slices, and record content and coverage live on disk.
+constexpr size_t kWindow = 256 * 1024;      // input look-ahead window
+constexpr size_t kStreamChunk = 64 * 1024;  // payload bytes per streamed read
+constexpr size_t kHashChunk = 256 * 1024;   // verify / copy buffer
+constexpr size_t kFragChunk = 64 * 1024;    // payload bytes per coverage chunk
 constexpr size_t kCovChunk = kFragChunk / 8 + 1;
 
 struct Options {
@@ -104,87 +111,6 @@ struct Rec {
         }
         return *this;
     }
-};
-
-// ---------------------------------------------------------------------------
-// Sequential byte source with a bounded look-ahead window.  The window is
-// large enough for one maximum-sized frame, so a frame is never split across
-// a refill and damaged-stream resynchronisation stays a pure memory scan.
-// ---------------------------------------------------------------------------
-class ByteSource {
-public:
-    explicit ByteSource(int fd) : fd_(fd), cap_(kInputCap) {
-        buf_ = static_cast<uint8_t*>(std::malloc(cap_));
-        if (!buf_) {
-            std::fprintf(stderr, "gwread: out of memory for input window\n");
-            std::exit(2);
-        }
-    }
-    ~ByteSource() { std::free(buf_); }
-
-    // Pointer to `need` bytes starting at the current position.  Returns
-    // false on clean end-of-input (fewer bytes remain) or on a read error
-    // (err() then returns true).
-    bool peek(size_t need, const uint8_t** out) {
-        if (need > cap_) {
-            err_ = true;
-            return false;
-        }
-        size_t off = static_cast<size_t>(pos_ - base_);
-        size_t have = n_ > off ? n_ - off : 0;
-        if (have >= need) {
-            *out = buf_ + off;
-            return true;
-        }
-        if (off > 0) {
-            std::memmove(buf_, buf_ + off, have);
-            base_ = pos_;
-            n_ = have;
-            off = 0;
-        }
-        while (n_ < need && !eof_) {
-            size_t room = cap_ - n_;
-            size_t want = std::min(room, static_cast<size_t>(1u << 20));
-            ssize_t r = ::read(fd_, buf_ + n_, want);
-            if (r < 0) {
-                if (errno == EINTR) continue;
-                err_ = true;
-                return false;
-            }
-            if (r == 0) {
-                eof_ = true;
-                break;
-            }
-            n_ += static_cast<size_t>(r);
-            bytes_ += static_cast<uint64_t>(r);
-        }
-        if (n_ < need) {
-            eof_ = true;
-            return false;
-        }
-        *out = buf_;
-        return true;
-    }
-
-    void advance(size_t n) {
-        pos_ += n;
-        if (pos_ > base_ + n_) pos_ = base_ + n_;
-    }
-
-    bool eof() const { return eof_ && pos_ >= base_ + n_; }
-    bool err() const { return err_; }
-    uint64_t bytes_read() const { return bytes_; }
-
-private:
-    int fd_;
-    size_t cap_;
-    uint8_t* buf_ = nullptr;
-    uint64_t base_ = 0;
-    size_t n_ = 0;
-    uint64_t pos_ = 0;
-    bool eof_ = false;
-    bool err_ = false;
-    uint64_t bytes_ = 0;
 };
 
 struct Ctx {
@@ -501,6 +427,124 @@ struct Mgr {
         }
     }
 
+    // Consume and validate one FRAG frame whose payload is too large to hold
+    // in the input window.  Payload bytes are spilled to a private staging
+    // file in bounded chunks while their CRC is computed; only after the
+    // whole payload and its trailing zero padding have arrived and the CRC
+    // matches are they merged into the record.  GWR1 frames are explicit
+    // length-delimited, so an embedded GWR1 frame inside a payload is just
+    // data and is read back verbatim.  The resident set stays bounded for any
+    // frame size.  A damaged frame poisons only the record it names.
+    void stream_large_frag(ByteSource& src, const Header& h, std::vector<uint8_t>& scratch,
+                           size_t pad, bool* short_, bool* crc_bad, bool* io_bad) {
+        *short_ = *crc_bad = *io_bad = false;
+        uint64_t len = h.payload_len;
+        uint64_t end = h.seq + len;
+        bool in_range = end <= c.opt.max_record && end >= h.seq;
+
+        Rec& r = get(h.record_id);
+        bool live = in_range && !r.failed && !r.published;
+
+        // Spill the payload (and, for the record of an out-of-range frame, the
+        // bytes are discarded) while hashing.  Records already finished need
+        // no spill: their payload is validated and dropped.
+        std::string spill_path;
+        int sfd = -1;
+        if (live) {
+            spill_path = make_staging_file(c, "spil");
+            sfd = ::open(spill_path.c_str(), O_RDWR);
+            if (sfd < 0) {
+                *io_bad = true;
+                return;
+            }
+        }
+        auto drop_spill = [&]() {
+            if (sfd >= 0) {
+                ::close(sfd);
+                sfd = -1;
+            }
+            unlink_quiet(spill_path);
+        };
+
+        Crc32Stream crc;
+        uint64_t off = 0;
+        bool stream_io = false;
+        while (off < len) {
+            size_t take = static_cast<size_t>(std::min<uint64_t>(len - off, scratch.size()));
+            bool sr = false;
+            if (!src.read_exact(scratch.data(), take, &sr)) {
+                drop_spill();
+                if (src.err()) {
+                    *io_bad = true;
+                    return;
+                }
+                *short_ = true;
+                return;
+            }
+            crc.update(scratch.data(), take);
+            if (sfd >= 0 && !pwrite_all(sfd, scratch.data(), take, off, &stream_io)) {
+                drop_spill();
+                *io_bad = true;
+                return;
+            }
+            off += take;
+        }
+        // The frame is only complete when its trailing padding has arrived.
+        bool padding_ok = true;
+        if (pad != 0) {
+            bool sr = false;
+            if (!src.read_exact(scratch.data(), pad, &sr)) {
+                drop_spill();
+                if (src.err()) {
+                    *io_bad = true;
+                    return;
+                }
+                *short_ = true;
+                return;
+            }
+            padding_ok = pad_is_zero(scratch.data(), pad);
+        }
+        if (!padding_ok || crc.final() != h.payload_crc) {
+            drop_spill();
+            *crc_bad = true;
+            return;
+        }
+
+        c.stats.frames_ok++;
+        if (!in_range) {
+            drop_spill();
+            report_failure(c, r, "offset_out_of_range");
+            return;
+        }
+        if (!live) {
+            drop_spill();
+            c.stats.frames_ignored++;
+            return;
+        }
+        if (end > r.max_end) r.max_end = end;
+
+        bool conflict = false;
+        bool merge_io = false;
+        uint64_t pos = h.seq;
+        uint64_t done = 0;
+        while (done < len) {
+            size_t take = static_cast<size_t>(std::min<uint64_t>(len - done, scratch.size()));
+            if (!pread_all(sfd, scratch.data(), take, done, &merge_io)) break;
+            if (!frag_write(r, pos, scratch.data(), take, &conflict)) break;
+            pos += take;
+            done += take;
+        }
+        drop_spill();
+        if (done < len) {
+            if (conflict) {
+                report_failure(c, r, "conflict");
+                return;
+            }
+            *io_bad = true;
+            return;
+        }
+    }
+
     void end(const Header& h, const uint8_t* payload) {
         Rec& r = get(h.record_id);
         if (r.failed || r.published) {
@@ -811,8 +855,9 @@ int main(int argc, char** argv) {
     }
 
     {
-        ByteSource src(in_fd);
+        ByteSource src(in_fd, kWindow);
         Mgr mgr(c);
+        std::vector<uint8_t> scratch(kStreamChunk);
         const uint8_t* p = nullptr;
         while (true) {
             if (!src.peek(40, &p)) {
@@ -838,45 +883,116 @@ int main(int argc, char** argv) {
                 continue;
             }
             size_t frame_need = 40 + static_cast<size_t>(h.payload_len);
-            if (!src.peek(frame_need, &p)) {
-                if (src.err()) {
+            size_t pad = frame_pad(h.payload_len);
+            if (frame_need + pad <= kWindow) {
+                // Small frame: the whole frame including its zero padding must
+                // be present before it counts as a valid frame, so a frame
+                // whose tail has not arrived yet is never treated as complete.
+                if (!src.peek(frame_need + pad, &p)) {
+                    if (src.err()) {
+                        std::fprintf(stderr, "gwread: input read error: %s\n",
+                                     std::strerror(errno));
+                        cleanup(c);
+                        return 2;
+                    }
+                    report_failure(c, mgr.get(h.record_id), "damaged_fragment");
+                    c.stats.frames_damaged++;
+                    src.advance(1);
+                    continue;
+                }
+                const uint8_t* payload = p + 40;
+                if (crc32_ieee(payload, h.payload_len) != h.payload_crc ||
+                    !pad_is_zero(payload + h.payload_len, pad)) {
+                    report_failure(c, mgr.get(h.record_id), "damaged_fragment");
+                    c.stats.frames_damaged++;
+                    // The declared length cannot be trusted: resynchronise one
+                    // byte later and scan for the next self-identifying header.
+                    src.advance(1);
+                    continue;
+                }
+                c.stats.frames_ok++;
+                if (h.type == kTypeFrag) {
+                    mgr.frag(h, payload);
+                } else if (h.type == kTypeEnd) {
+                    mgr.end(h, payload);
+                } else {
+                    mgr.abort_marker(h);
+                }
+                src.advance(frame_need + pad);
+                continue;
+            }
+            // Large frame.  An END is always small (its payload is exactly
+            // 44 bytes, enforced by the header parser), so only FRAG and
+            // ABORT frames reach here.
+            src.advance(40);
+            if (h.type == kTypeAbort) {
+                // Large ABORT carries diagnostic text; consume and validate it
+                // without buffering.  If sound, the record is discarded by the
+                // abort; if damaged, it is reported as a damaged frame.  Either
+                // way the scan resumes after the declared extent.
+                Crc32Stream acrc;
+                uint64_t left = h.payload_len;
+                bool sr = false;
+                bool io_bad = false;
+                bool padding_ok = true;
+                while (left > 0) {
+                    size_t take = static_cast<size_t>(std::min<uint64_t>(left, scratch.size()));
+                    if (!src.read_exact(scratch.data(), take, &sr)) {
+                        io_bad = src.err();
+                        break;
+                    }
+                    acrc.update(scratch.data(), take);
+                    left -= take;
+                }
+                if (!sr && !io_bad && pad != 0) {
+                    if (!src.read_exact(scratch.data(), pad, &sr)) {
+                        io_bad = src.err();
+                    } else {
+                        padding_ok = pad_is_zero(scratch.data(), pad);
+                    }
+                }
+                if (io_bad) {
                     std::fprintf(stderr, "gwread: input read error: %s\n", std::strerror(errno));
                     cleanup(c);
                     return 2;
                 }
-                // Fewer bytes remain than this header claims: the payload is
-                // short (transport truncation or a damaged header).  The
-                // record cannot be trusted; resynchronise one byte later so
-                // that any later frames packed into the remaining bytes are
-                // still found.  (At true end-of-stream this simply runs off
-                // the buffer.)
-                report_failure(c, mgr.get(h.record_id), "damaged_fragment");
-                c.stats.frames_damaged++;
-                src.advance(1);
-                continue;
-            }
-            const uint8_t* payload = p + 40;
-            if (crc32_ieee(payload, h.payload_len) != h.payload_crc) {
-                report_failure(c, mgr.get(h.record_id), "damaged_fragment");
-                c.stats.frames_damaged++;
-                // The declared length cannot be trusted: resynchronise one
-                // byte later and scan for the next self-identifying header.
-                src.advance(1);
-                continue;
-            }
-            c.stats.frames_ok++;
-            if (h.type == kTypeFrag) {
-                mgr.frag(h, payload);
-            } else if (h.type == kTypeEnd) {
-                mgr.end(h, payload);
-            } else {
+                if (sr || !padding_ok || acrc.final() != h.payload_crc) {
+                    report_failure(c, mgr.get(h.record_id), "damaged_fragment");
+                    c.stats.frames_damaged++;
+                    src.advance(1);
+                    continue;
+                }
+                c.stats.frames_ok++;
                 mgr.abort_marker(h);
+                continue;
             }
-            size_t pad = frame_pad(h.payload_len);
-            src.advance(frame_need);
-            if (pad != 0) {
-                const uint8_t* q = nullptr;
-                if (src.peek(pad, &q)) src.advance(pad);
+            bool short_ = false;
+            bool io_bad = false;
+            bool crc_bad = false;
+            mgr.stream_large_frag(src, h, scratch, pad, &short_, &crc_bad, &io_bad);
+            if (io_bad) {
+                std::fprintf(stderr, "gwread: input or staging I/O failed: %s\n",
+                             std::strerror(errno));
+                cleanup(c);
+                return 2;
+            }
+            if (short_) {
+                // The stream ended inside the claimed frame.  Resume the scan
+                // one byte past the header: whatever arrived of the frame may
+                // itself contain complete, self-identifying frames, and they
+                // must be found.  (A truncated frame cannot commit its own
+                // record either way.)
+                report_failure(c, mgr.get(h.record_id), "damaged_fragment");
+                c.stats.frames_damaged++;
+                src.advance(1);
+                continue;
+            }
+            if (crc_bad) {
+                // The declared extent was consumed to check the payload; the
+                // frame is damaged but the scan resumes cleanly after it.
+                report_failure(c, mgr.get(h.record_id), "damaged_fragment");
+                c.stats.frames_damaged++;
+                continue;
             }
         }
         c.stats.bytes_read = src.bytes_read();
