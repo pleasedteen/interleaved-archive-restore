@@ -13,7 +13,7 @@ sequentially (a file or stdin; the reader never seeks).  The stream is a
 sequence of frames, each padded to the next multiple of 8 bytes.  All
 integers are little-endian.
 
-Frame header (40 bytes):
+Frame header, version 1 (40 bytes):
 
   off  size  field
   0    4     magic       ASCII "GWR1"
@@ -28,6 +28,15 @@ Frame header (40 bytes):
   32   4     payload_crc CRC-32 over the payload bytes
   36   4     reserved    must be 0
   40   payload_len        payload
+       pad                 zero bytes to the next 8-byte boundary
+
+Frame header, version 2 (48 bytes): identical to version 1 through byte 39,
+with `version == 2`, `header_len == 48`, the header CRC over bytes [12,48),
+and one appended field:
+
+  off  size  field
+  40   8     stream_off  absolute byte offset of this frame in the stream
+  48   payload_len        payload
        pad                 zero bytes to the next 8-byte boundary
 
 CRC-32 is the ordinary "zlib" CRC-32 (polynomial 0xEDB88320, reflected,
@@ -60,6 +69,40 @@ searches forward for the next valid header, so damage is contained to the
 frames that are damaged.  In particular a fragment whose payload is shorter
 than its declared length costs only that record (which is reported as failed);
 every later record in the stream is still delivered.
+
+### Version 2 (GWR2) headers: provable frame boundaries
+
+Version 1 headers cannot, by themselves, prove where a frame begins.  After a
+truncated frame the reader resynchronises by scanning for the next valid
+header, so a complete archive that happens to live inside another frame's
+payload can be mistaken for real frames.  On a live (still-open) pipe a large
+declared payload that never fully arrives could also make the reader wait
+before reaching a later, short record.
+
+Version 2 (`version == 2`, `header_len == 48`) fixes both problems.  Its header
+is the 40-byte version-1 layout with one extra little-endian u64 appended at
+bytes [40,48):
+
+    stream_off  absolute byte offset of this frame's first header byte
+                in the capture stream
+
+and the header CRC now covers bytes [12,48).  Everything else (payload CRC,
+frame types, 8-byte padding, END/ABORT payloads) is unchanged.  A version-2
+reader resynchronises only onto a header whose `stream_off` equals the
+reader's current absolute position, so bytes inside any frame's payload can
+never be accepted as a frame boundary, whatever they contain.  Reads are
+non-blocking with a bounded grace window, so when a frame's declared payload
+stops arriving on an open pipe the reader fails just that record and
+immediately drains to the next genuine boundary; a short record and its END
+that follow are delivered while the input is still open.  Version-1 streams
+keep their original byte-scan recovery and remain fully readable; a stream's
+version is taken from its first trustworthy frame.
+
+Version 2 costs 8 extra header bytes per frame and nothing else: for the
+96 MiB x 2, 1 MiB-fragment requirement scenario a GWR2 volume is only a few
+KiB larger than the equivalent GWR1 volume (the contractual ceiling is
+2 MiB).  Produce one with `gwgen make --v2 ...` (the single-frame
+`frag|end|abort` emitters accept `--v2` too).
 
 2. What the reader guarantees
 -----------------------------
@@ -171,14 +214,17 @@ Example (shell):
 ------------------------------
 
     make                 # builds build/gwread and build/gwgen
-    make test            # 22 experiments: stories, streaming visibility,
-                         # one-byte fragments, 96 MiB x 2 scenario
-    make san             # same suite under ASan/UBSan plus 200 mutated streams
+    make test            # 26 experiments: stories, streaming visibility,
+                         # one-byte fragments, GWR2 truncation containment,
+                         # 96 MiB x 2 scenario
+    make san             # same suite under ASan/UBSan plus 400 mutated streams
     make bench           # requirement scenario through stdin, prints peak RSS
 
 `build/gwgen` is the local stream generator (the "造卷" entry point).  It
 writes deterministic original bytes (splitmix64 keyed by record id and
-offset), so a fixture's expected bytes can be recomputed independently:
+offset), so a fixture's expected bytes can be recomputed independently.  By
+default it emits version-1 frames; `--v2` selects the stream-offset-anchored
+version-2 framing (see section 1).
 
     # record 1: 96 MiB open, record 2: 96 MiB open, record 3: 8 MiB closed,
     # all fragments <= 1 MiB, interleaved round-robin:

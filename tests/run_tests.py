@@ -7,6 +7,7 @@ Builds fixture streams, runs the reader over each one, and checks:
   * delivered bytes match an independent reconstruction of the original,
   * no bytes of a failed record are visible in the result directory,
   * streaming delivery: a finished record is readable while stdin is open,
+  * truncated-retransmit containment for version-2 (GWR2) streams,
   * the resident-set bound for the 96 MiB x 2 interleaved scenario.
 
 Only the standard library is used.  Runs under `python3 -I` so a planted
@@ -475,16 +476,10 @@ def exp_stdin_pipe(r, gen):
         r.ok(name)
 
 
-def exp_fuzz(r, reader, count, gen):
-    """Mutated streams must never crash and must never leak a failed record or
-    deliver bytes that do not match the manifest."""
-    name = "fuzz"
-    src = os.path.join(r.work, "fuzz_src.bin")
-    subprocess.run([gen, "make", "--out", src, "--seed", "77",
-                    "--interleave", "--fragment-max", "512",
-                    "5000", "4000", "6000"], check=True)
-    base = open(src, "rb").read()
-    rng = random.Random(4242)
+def _fuzz_one_base(r, reader, count, base, name, seed):
+    """Mutate one base stream; the reader must never crash, leak a failed
+    record, or deliver bytes that disagree with the manifest."""
+    rng = random.Random(seed)
     out = os.path.join(r.work, "out_" + name)
     stage = os.path.join(r.work, "stage_" + name)
     ok = True
@@ -547,6 +542,232 @@ def exp_fuzz(r, reader, count, gen):
         ok = False
     if ok:
         r.ok("%s (%d mutated streams)" % (name, count))
+    return ok
+
+
+def _v2_base_stream(r):
+    """A small interleaved version-2 stream, including one retransmit."""
+    specs = {60: 5000, 61: 4000, 62: 6000}
+    parts = []
+    off = 0
+
+    def emit(fr):
+        nonlocal off
+        parts.append(fr)
+        off += story.frame_len(fr)
+
+    plan = {rid: list(range(0, n, 512)) for rid, n in specs.items()}
+    maxturns = max(len(v) for v in plan.values())
+    for t in range(maxturns):
+        for rid in specs:
+            starts = plan[rid]
+            if t < len(starts):
+                o = starts[t]
+                n = min(512, specs[rid] - o)
+                emit(v2_frag(rid, o, synth(rid, n, o), off))
+                if rid == 60 and t == 1:  # one retransmit, identical bytes
+                    emit(v2_frag(rid, o, synth(rid, n, o), off))
+    for rid, n in specs.items():
+        emit(v2_end(rid, synth(rid, n), off))
+    return b"".join(parts)
+
+
+def exp_fuzz(r, reader, count, gen):
+    """Mutated streams must never crash and must never leak a failed record or
+    deliver bytes that do not match the manifest.  Runs against both a version-1
+    generator stream and a hand-built version-2 stream."""
+    src = os.path.join(r.work, "fuzz_src.bin")
+    subprocess.run([gen, "make", "--out", src, "--seed", "77",
+                    "--interleave", "--fragment-max", "512",
+                    "5000", "4000", "6000"], check=True)
+    base = open(src, "rb").read()
+    _fuzz_one_base(r, reader, count, base, "fuzz", 4242)
+    _fuzz_one_base(r, reader, count, _v2_base_stream(r), "fuzz_v2", 909090)
+
+
+# ---------------------------------------------------------------------------
+# Version 2 (GWR2) experiments: stream-offset-anchored framing
+# ---------------------------------------------------------------------------
+
+def v2_hdr(typ, rec, seq, payload, stream_off, bad_crc=False):
+    head = story.hdr(typ, rec, seq, len(payload),
+                     (zlib.crc32(payload) & 0xFFFFFFFF)
+                     ^ (0xDEADBEEF if bad_crc else 0),
+                     version=2, stream_off=stream_off)
+    pad = (8 - len(payload) % 8) % 8
+    return head + payload + b"\0" * pad
+
+
+def v2_frag(rec, seq, data, stream_off, bad_crc=False):
+    return v2_hdr(1, rec, seq, data, stream_off, bad_crc=bad_crc)
+
+
+def v2_end(rec, data, stream_off):
+    p, _sha, _crc = end_payload(len(data), data)
+    return v2_hdr(2, rec, len(data), p, stream_off)
+
+
+def exp_v2_clean(r):
+    """A normal version-2 stream interleaves and verifies like version 1."""
+    name = "v2_clean"
+    a, b = 50, 51
+    la, lb = 5000, 3000
+    da, db = synth(a, la), synth(b, lb)
+    parts = []
+    off = 0
+    o = 0
+    while o < la:
+        n = min(777, la - o)
+        fr = v2_frag(a, o, da[o:o + n], off)
+        parts.append(fr); off += story.frame_len(fr); o += n
+    o = 0
+    while o < lb:
+        n = min(500, lb - o)
+        fr = v2_frag(b, o, db[o:o + n], off)
+        parts.append(fr); off += story.frame_len(fr); o += n
+    e = v2_end(a, da, off); parts.append(e); off += story.frame_len(e)
+    e = v2_end(b, db, off); parts.append(e)
+    path = os.path.join(r.work, name + ".bin")
+    story.write_stream(path, parts)
+    r.check_stream(name, path,
+                   {a: (la, hashlib.sha256(da).hexdigest()),
+                    b: (lb, hashlib.sha256(db).hexdigest())}, {})
+
+
+def exp_v2_truncated_retransmit(r, reader):
+    """The headline fix.  A truncated retransmit whose delivered payload
+    contains a *complete* embedded archive (record 2) only fails its own
+    record id (1); the embedded record is never delivered; and a very short
+    following record (3) plus its END is read while the input is still open.
+    Runs both from a file and from a held-open pipe."""
+    name = "v2_trunc_retransmit"
+    A = synth(1, 65536)
+    B = synth(2, 4096)
+    C = synth(3, 37)
+    parts = []
+    off = 0
+    fr = v2_frag(1, 0, A[:8192], off)
+    parts.append(fr); off += story.frame_len(fr)
+
+    # The embedded complete archive uses arbitrary stream offsets, so it can
+    # never match the reader's real position.
+    emb = v2_frag(2, 0, B, 9999)
+    emb += v2_end(2, B, 9999 + story.frame_len(emb))
+    declared = 1024 * 1024
+    body = b"\xAA" * 12345 + emb + b"\xBB" * (declared - 12345 - len(emb))
+    # Header describes the full 1 MiB payload (correct CRC over all of it),
+    # but only a truncated prefix is physically delivered.
+    retr_head = story.hdr(1, 1, 0, declared, zlib.crc32(body) & 0xFFFFFFFF,
+                          version=2, stream_off=off)
+    cut = 12345 + len(emb) + 500
+    truncated_frame = retr_head + body[:cut]
+    parts.append(truncated_frame)
+    off += len(truncated_frame)
+    fr = v2_frag(3, 0, C, off)
+    parts.append(fr); off += story.frame_len(fr)
+    e = v2_end(3, C, off)
+    parts.append(e)
+    stream = b"".join(parts)
+    path = os.path.join(r.work, name + ".bin")
+    with open(path, "wb") as f:
+        f.write(stream)
+    ok = r.check_stream(name, path,
+                        {3: (len(C), hashlib.sha256(C).hexdigest())},
+                        {1: "damaged_fragment"})
+
+    # Live-pipe variant: input stays open after every frame is written.
+    pname = name + "_pipe"
+    out = os.path.join(r.work, "out_" + pname)
+    stage = os.path.join(r.work, "stage_" + pname)
+    shutil.rmtree(out, ignore_errors=True)
+    shutil.rmtree(stage, ignore_errors=True)
+    os.makedirs(out); os.makedirs(stage)
+    proc = subprocess.Popen([reader, "--out", out, "--staging", stage,
+                             "--in", "-", "--quiet"],
+                            stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc.stdin.write(stream); proc.stdin.flush()
+    target = os.path.join(out, "rec-%016x.bin" % 3)
+    deadline = time.time() + 10
+    published = False
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            break
+        if os.path.exists(target):
+            published = True
+            break
+        time.sleep(0.02)
+    if not published:
+        r.fail(pname, "short record not read while input was open")
+        ok = False
+    else:
+        data = open(target, "rb").read()
+        if data != C:
+            r.fail(pname, "record 3 bytes differ")
+            ok = False
+    # The embedded record must never surface, even while the pipe is open.
+    if any("%016x" % 2 in f for f in os.listdir(out)):
+        r.fail(pname, "embedded record 2 leaked into result dir")
+        ok = False
+    proc.stdin.close()
+    proc.wait(timeout=20)
+    man = {}
+    for line in open(os.path.join(out, "manifest.jsonl")):
+        ev = json.loads(line)
+        if ev.get("event") == "record":
+            man[ev["record_id"]] = ev
+    if set(man) != {1, 3} or man[1].get("reason") != "damaged_fragment":
+        r.fail(pname, "manifest mismatch: %s" % man)
+        ok = False
+    if ok:
+        r.ok(pname)
+    return ok
+
+
+def exp_v2_overhead_and_rss(r, gen):
+    """Same fragment plan emitted as GWR1 and GWR2: the version-2 volume may
+    exceed the version-1 volume by at most 2 MiB, and the reader's peak RSS
+    stays under 64 MiB on the 96 MiB x 2 interleaved scenario."""
+    name = "v2_overhead_rss"
+    work = r.work
+    paths = {}
+    for ver, flag in (("v1", []), ("v2", ["--v2"])):
+        outp = os.path.join(work, "%s_%s.bin" % (name, ver))
+        orig = {rid: os.path.join(work, "%s_orig_%s_%d" % (name, ver, rid))
+                for rid in (1, 2, 3)}
+        subprocess.run([gen, "make", "--out", outp, "--seed", "2024",
+                        "--interleave", "--fragment-max", str(MIB)] + flag + [
+                            "%d:%s" % (96 * MIB, orig[1]),
+                            "%d:%s" % (96 * MIB, orig[2]),
+                            "%d:%s" % (8 * MIB, orig[3])], check=True)
+        paths[ver] = (outp, orig)
+    s1 = os.path.getsize(paths["v1"][0])
+    s2 = os.path.getsize(paths["v2"][0])
+    ok = True
+    if s2 - s1 > 2 * MIB:
+        r.fail(name, "overhead %d bytes exceeds 2 MiB" % (s2 - s1))
+        ok = False
+    p, out, manifest, summary, _elapsed = r.run_stream(name, paths["v2"][0])
+    if p.returncode != 0:
+        r.fail(name, "reader exited %d" % p.returncode)
+        return False
+    for rid in (1, 2, 3):
+        m = manifest.get(rid)
+        if not m or m["status"] != "ok":
+            r.fail(name, "record %d not delivered: %s" % (rid, m))
+            ok = False
+            continue
+        got = open(os.path.join(out, m["file"]), "rb").read()
+        want = open(paths["v2"][1][rid], "rb").read()
+        if got != want:
+            r.fail(name, "record %d bytes differ" % rid)
+            ok = False
+    rss = summary.get("peak_rss_kib", 0) if summary else 0
+    if rss > RSS_LIMIT_KIB:
+        r.fail(name, "peak RSS %d KiB > %d KiB" % (rss, RSS_LIMIT_KIB))
+        ok = False
+    if ok:
+        r.ok("%s (overhead %d B, peak RSS %d KiB)" % (name, s2 - s1, rss))
+    return ok
 
 
 # ---------------------------------------------------------------------------
@@ -579,10 +800,13 @@ def main(argv):
     exp_streaming_visibility(r, args.reader)
     exp_tiny_fragments(r)
     exp_stdin_pipe(r, args.gen)
+    exp_v2_clean(r)
+    exp_v2_truncated_retransmit(r, args.reader)
     if args.fuzz:
         exp_fuzz(r, args.reader, args.fuzz, args.gen)
     if not args.skip_large:
         exp_large(r, args.gen)
+        exp_v2_overhead_and_rss(r, args.gen)
 
     print()
     print("%d passed, %d failed" % (r.passes, len(r.failures)))

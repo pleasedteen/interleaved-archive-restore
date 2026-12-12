@@ -11,7 +11,17 @@
 // 288 KiB of coverage/compare buffers, and O(1) bookkeeping per open record.
 // Exact per-byte coverage is kept in a bitmap file in the staging area, never
 // in RAM, so the resident set does not grow with record size or fragment
-// count.  Measured peak (VmHWM): ~6 MiB; ceiling for this task is 64 MiB.
+// count.  Measured peak (VmHWM): ~7 MiB; ceiling for this task is 64 MiB.
+//
+// Framing: both wire versions are read.  Version 2 headers carry the frame's
+// absolute stream offset; resynchronisation after a damaged frame only accepts
+// headers whose offset matches the current position, so an archive embedded in
+// another frame's payload can never be treated as a real frame, and a
+// truncated retransmission fails only its own record.  The input descriptor is
+// driven non-blockingly: when a frame's declared payload stops arriving on a
+// still-open pipe, a bounded grace window distinguishes a slow producer from a
+// truncation, after which the reader drains to the next boundary and keeps
+// delivering later records without waiting for the missing bytes.
 //
 // Result layout (see README.md):
 //   OUT/rec-<id:016x>.bin   one file per delivered record, original bytes
@@ -31,6 +41,7 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -50,6 +61,12 @@ constexpr size_t kInputCap = kMaxFramePayload + 64 * 1024;  // 8 MiB + 64 KiB
 constexpr size_t kHashChunk = 1u << 20;
 constexpr size_t kFragChunk = 256 * 1024;   // payload bytes per coverage chunk
 constexpr size_t kCovChunk = kFragChunk / 8 + 1;
+// When a frame's declared payload cannot be completed on a still-open
+// descriptor, wait this long for more bytes before declaring the frame
+// truncated.  Legitimate slow producers keep the pipe fed within this window;
+// a transport that cut the frame short sends nothing, so the bounded wait
+// recovers promptly instead of stalling the whole stream.
+constexpr int kTruncGraceMs = 1000;
 
 struct Options {
     std::string in = "-";
@@ -119,50 +136,57 @@ public:
             std::fprintf(stderr, "gwread: out of memory for input window\n");
             std::exit(2);
         }
+        // Non-blocking reads let the framing layer distinguish "no bytes right
+        // now" (EAGAIN) from "the stream ended" (read returns 0), which is the
+        // distinction truncation recovery on a live pipe depends on.
+        int flags = ::fcntl(fd_, F_GETFL, 0);
+        if (flags >= 0) {
+            ::fcntl(fd_, F_SETFL, flags | O_NONBLOCK);
+            pollable_ = true;
+        }
     }
     ~ByteSource() { std::free(buf_); }
 
-    // Pointer to `need` bytes starting at the current position.  Returns
-    // false on clean end-of-input (fewer bytes remain) or on a read error
-    // (err() then returns true).
+    // Pointer to `need` bytes at the current position.  Blocks until the bytes
+    // arrive or the input ends; used only at a trusted frame boundary.
+    // Returns false on clean end-of-input (eof()) or read error (err()).
     bool peek(size_t need, const uint8_t** out) {
-        if (need > cap_) {
+        drained_ = false;
+        return fill(need, out, true);
+    }
+
+    // Non-blocking variant for resynchronisation scans inside a frame whose
+    // declared length cannot be trusted (a truncated or CRC-bad payload).
+    // Bytes already in the window, plus at most one immediate read, are all
+    // that is consumed: a following short frame on a still-open pipe is
+    // reached without waiting for the damaged frame's declared payload.  On
+    // failure call eof() for a genuine stream end, drained() for "window
+    // exhausted but the descriptor is still open".
+    bool peek_available(size_t need, const uint8_t** out) {
+        drained_ = false;
+        return fill(need, out, false);
+    }
+
+    // Wait up to timeout_ms for the descriptor to become readable.  Returns
+    // true if data may be pending, false on timeout, hang-up or error (inspect
+    // eof()/err()).  Used to give a legitimately slow payload a bounded grace
+    // window before a short frame is declared truncated.
+    bool wait_readable(int timeout_ms) {
+        if (!pollable_) return true;  // regular files read immediately
+        struct pollfd pfd;
+        pfd.fd = fd_;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = ::poll(&pfd, 1, timeout_ms);
+        if (pr <= 0) return false;  // timeout (0) or error (-1)
+        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) {
             err_ = true;
             return false;
         }
-        size_t off = static_cast<size_t>(pos_ - base_);
-        size_t have = n_ > off ? n_ - off : 0;
-        if (have >= need) {
-            *out = buf_ + off;
-            return true;
-        }
-        if (off > 0) {
-            std::memmove(buf_, buf_ + off, have);
-            base_ = pos_;
-            n_ = have;
-            off = 0;
-        }
-        while (n_ < need && !eof_) {
-            size_t room = cap_ - n_;
-            size_t want = std::min(room, static_cast<size_t>(1u << 20));
-            ssize_t r = ::read(fd_, buf_ + n_, want);
-            if (r < 0) {
-                if (errno == EINTR) continue;
-                err_ = true;
-                return false;
-            }
-            if (r == 0) {
-                eof_ = true;
-                break;
-            }
-            n_ += static_cast<size_t>(r);
-            bytes_ += static_cast<uint64_t>(r);
-        }
-        if (n_ < need) {
+        if ((pfd.revents & POLLHUP) != 0 && (pfd.revents & POLLIN) == 0) {
             eof_ = true;
             return false;
         }
-        *out = buf_;
         return true;
     }
 
@@ -173,9 +197,105 @@ public:
 
     bool eof() const { return eof_ && pos_ >= base_ + n_; }
     bool err() const { return err_; }
+    bool drained() const { return drained_; }
     uint64_t bytes_read() const { return bytes_; }
 
 private:
+    // One read(2), mapping EAGAIN/EWOULDBLOCK to *would_block instead of an
+    // error.  Returns 0 at hang-up/EOF.
+    ssize_t read_once(size_t want, bool* would_block) {
+        *would_block = false;
+        ssize_t r = ::read(fd_, buf_ + n_, want);
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            *would_block = true;
+            return 0;
+        }
+        return r;
+    }
+
+    bool fill(size_t need, const uint8_t** out, bool block) {
+        if (need > cap_) {
+            err_ = true;
+            return false;
+        }
+        size_t off = static_cast<size_t>(pos_ - base_);
+        if (n_ >= off && n_ - off >= need) {
+            *out = buf_ + off;
+            return true;
+        }
+        if (off > 0) {
+            std::memmove(buf_, buf_ + off, n_ - off);
+            base_ = pos_;
+            n_ -= off;
+        }
+        bool did_read = false;
+        while (n_ < need && !eof_ && !err_) {
+            if (!block && did_read) break;
+            size_t room = cap_ - n_;
+            size_t want = std::min(room, static_cast<size_t>(1u << 20));
+            bool would_block = false;
+            ssize_t r = read_once(want, &would_block);
+            if (would_block) {
+                if (!block) {
+                    drained_ = true;
+                    break;
+                }
+                if (!wait_ready()) {
+                    if (eof_) break;
+                    err_ = true;
+                    return false;
+                }
+                continue;
+            }
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                err_ = true;
+                return false;
+            }
+            if (r == 0) {
+                eof_ = true;
+                break;
+            }
+            did_read = true;
+            n_ += static_cast<size_t>(r);
+            bytes_ += static_cast<uint64_t>(r);
+        }
+        off = static_cast<size_t>(pos_ - base_);
+        if (n_ < off + need) {
+            if (!block && !eof_) drained_ = true;
+            return false;
+        }
+        *out = buf_ + off;
+        return true;
+    }
+
+    // Block until the descriptor is readable or hangs up.  Sets eof_ on a
+    // hang-up with no data pending; returns false on a poll error.
+    bool wait_ready() {
+        if (!pollable_) return true;  // regular files never gave EAGAIN
+        struct pollfd pfd;
+        pfd.fd = fd_;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = ::poll(&pfd, 1, -1);
+        if (pr < 0) {
+            if (errno == EINTR) return wait_ready();
+            err_ = true;
+            return false;
+        }
+        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) {
+            err_ = true;
+            return false;
+        }
+        // POLLHUP can coincide with final buffered data; leave it to the next
+        // read.  A hang-up with nothing readable is definite end-of-input.
+        if ((pfd.revents & POLLHUP) != 0 && (pfd.revents & POLLIN) == 0) {
+            eof_ = true;
+            return false;
+        }
+        return true;
+    }
+
     int fd_;
     size_t cap_;
     uint8_t* buf_ = nullptr;
@@ -184,6 +304,8 @@ private:
     uint64_t pos_ = 0;
     bool eof_ = false;
     bool err_ = false;
+    bool drained_ = false;
+    bool pollable_ = false;
     uint64_t bytes_ = 0;
 };
 
@@ -564,8 +686,12 @@ struct Mgr {
 
     // Header bytes that fail full validation but carry a trustworthy checksum
     // still identify a record, so the record can be reported as failed even
-    // when its fragment is unusable.
-    void invalid_header(const uint8_t* p) {
+    // when its fragment is unusable.  This salvage is only sound on version 1
+    // streams: a version 2 stream proves frame boundaries with the stream
+    // offset, so bytes off a genuine boundary are never interpreted at all.
+    void invalid_header(const uint8_t* p, uint64_t stream_pos, int stream_version) {
+        (void)stream_pos;
+        if (stream_version == kVersion2) return;
         if (!magic_at(p) || p[7] != kHeaderLen) return;
         if (rd_u32(p + 8) != crc32_ieee(p + 12, 28)) return;
         uint64_t id = rd_u64(p + 16);
@@ -814,8 +940,87 @@ int main(int argc, char** argv) {
         ByteSource src(in_fd);
         Mgr mgr(c);
         const uint8_t* p = nullptr;
+        // Absolute byte position of the next unconsumed input byte.  Version 2
+        // headers name this position, which anchors frame boundaries.
+        uint64_t stream_pos = 0;
+        // Version of the first trustworthy frame: version 2 resynchronisation
+        // only accepts headers whose declared stream offset matches our
+        // position, so frames embedded in payload bytes can never be mistaken
+        // for real frames.  Version 1 streams keep the legacy byte-scan
+        // behaviour (they cannot prove frame origin).
+        int stream_version = 0;
+        // Set after a damaged/truncated frame whose declared length cannot be
+        // trusted.  While draining, every look-ahead issues at most one read:
+        // the scan walks bytes already buffered and never waits for the
+        // damaged frame's full declared payload, so a short later frame on a
+        // still-open pipe is reached immediately.  Cleared once a genuine
+        // frame boundary is found again.
+        bool drain = false;
+        auto probe = [&](size_t need, const uint8_t** q) -> bool {
+            if (!drain) return src.peek(need, q);
+            if (src.peek_available(need, q)) return true;
+            if (src.err() || !src.drained()) return false;  // error or true EOF
+            // The buffered prefix is exhausted but the input is still open.
+            // Wait a bounded grace window for fresh bytes: never spin, and
+            // treat an idle pipe like a pause rather than a hang-up so a slow
+            // producer can resume.  After the wait, re-check non-blockingly.
+            src.wait_readable(kTruncGraceMs);
+            if (src.err() || src.eof()) return false;
+            return src.peek_available(need, q);
+        };
         while (true) {
-            if (!src.peek(40, &p)) {
+            if (!probe(4, &p)) {
+                if (src.err()) {
+                    std::fprintf(stderr, "gwread: input read error: %s\n", std::strerror(errno));
+                    cleanup(c);
+                    return 2;
+                }
+                break;  // clean end-of-input
+            }
+            if (!magic_at(p)) {
+                src.advance(1);
+                ++stream_pos;
+                continue;
+            }
+            uint8_t ver = p[4];
+            uint8_t hlen = p[7];
+            if ((ver != kVersion || hlen != kHeaderLen) &&
+                (ver != kVersion2 || hlen != kHeaderLen2)) {
+                // Damaged or foreign header: let the version-1 salvage path
+                // name the record when the checksum still validates.
+                mgr.invalid_header(p, stream_pos, stream_version);
+                src.advance(1);
+                ++stream_pos;
+                continue;
+            }
+            if (stream_version == 0) stream_version = ver;
+            const size_t header_len = hlen;
+
+            // During v2 resynchronisation only a header that names the exact
+            // stream position can be a genuine frame boundary.  Anything else
+            // (in particular a complete archive embedded in another frame's
+            // payload) is skipped one byte at a time until the real boundary.
+            if (stream_version == kVersion2) {
+                if (ver != kVersion2) {
+                    src.advance(1);
+                    ++stream_pos;
+                    continue;
+                }
+                if (!probe(header_len, &p)) {
+                    if (src.err()) {
+                        std::fprintf(stderr, "gwread: input read error: %s\n",
+                                     std::strerror(errno));
+                        cleanup(c);
+                        return 2;
+                    }
+                    break;  // a cut-off header at true end-of-input
+                }
+                if (rd_u64(p + 40) != stream_pos) {
+                    src.advance(1);
+                    ++stream_pos;
+                    continue;
+                }
+            } else if (!probe(header_len, &p)) {
                 if (src.err()) {
                     std::fprintf(stderr, "gwread: input read error: %s\n", std::strerror(errno));
                     cleanup(c);
@@ -823,47 +1028,99 @@ int main(int argc, char** argv) {
                 }
                 break;
             }
+
             Header h;
-            if (!parse_fixed_header(p, &h)) {
-                mgr.invalid_header(p);
+            bool header_ok = (ver == kVersion2) ? parse_v2_header(p, &h)
+                                                : parse_fixed_header(p, &h);
+            if (!header_ok) {
+                mgr.invalid_header(p, stream_pos, stream_version);
+                c.stats.frames_damaged++;
+                drain = true;
                 src.advance(1);
+                ++stream_pos;
                 continue;
             }
-            if (h.payload_len != 0 && h.seq > c.opt.max_record) {
+            if (h.seq > c.opt.max_record ||
+                h.seq + static_cast<uint64_t>(h.payload_len) < h.seq ||
+                h.seq + static_cast<uint64_t>(h.payload_len) > c.opt.max_record) {
                 // Well-formed header naming an impossible offset: the record
-                // cannot be honoured, but the frame itself is still valid.
+                // cannot be honoured, but the frame itself is still valid, so
+                // framing stays trustworthy and draining is not required.
                 report_failure(c, mgr.get(h.record_id), "offset_out_of_range");
                 c.stats.frames_damaged++;
                 src.advance(1);
+                ++stream_pos;
                 continue;
             }
-            size_t frame_need = 40 + static_cast<size_t>(h.payload_len);
-            if (!src.peek(frame_need, &p)) {
+            size_t frame_need = header_len + static_cast<size_t>(h.payload_len);
+            // First try to complete the frame without blocking: consume the
+            // window plus at most one immediate read.  Three outcomes:
+            //   * success: validate the payload normally;
+            //   * eof()  : a regular file / closed pipe ended first, so the
+            //              frame is definitively truncated;
+            //   * drained(): a still-open descriptor has no more bytes right
+            //              now.  At a trusted boundary give a slow payload a
+            //              bounded grace window; if nothing arrives, treat the
+            //              frame as truncated and drain to the next boundary.
+            if (!src.peek_available(frame_need, &p)) {
                 if (src.err()) {
                     std::fprintf(stderr, "gwread: input read error: %s\n", std::strerror(errno));
                     cleanup(c);
                     return 2;
                 }
-                // Fewer bytes remain than this header claims: the payload is
-                // short (transport truncation or a damaged header).  The
-                // record cannot be trusted; resynchronise one byte later so
-                // that any later frames packed into the remaining bytes are
-                // still found.  (At true end-of-stream this simply runs off
-                // the buffer.)
-                report_failure(c, mgr.get(h.record_id), "damaged_fragment");
-                c.stats.frames_damaged++;
-                src.advance(1);
-                continue;
+                if (src.drained() && !drain && src.wait_readable(kTruncGraceMs)) {
+                    // Data arrived (or a regular file is ready): keep filling
+                    // the frame with ordinary blocking reads.
+                    const uint8_t* qp = nullptr;
+                    if (src.peek(frame_need, &qp)) {
+                        p = qp;
+                    } else {
+                        if (src.err()) {
+                            std::fprintf(stderr, "gwread: input read error: %s\n",
+                                         std::strerror(errno));
+                            cleanup(c);
+                            return 2;
+                        }
+                        report_failure(c, mgr.get(h.record_id), "damaged_fragment");
+                        c.stats.frames_damaged++;
+                        drain = true;
+                        src.advance(1);
+                        ++stream_pos;
+                        continue;
+                    }
+                } else {
+                    // True end-of-input, grace-window timeout on an idle pipe,
+                    // or truncation found while already draining: fail only the
+                    // record this verified header names.  The drain scan then
+                    // locates the next genuine boundary without interpreting
+                    // any bytes inside the damaged frame's payload.
+                    if (src.err()) {
+                        std::fprintf(stderr, "gwread: input read error: %s\n",
+                                     std::strerror(errno));
+                        cleanup(c);
+                        return 2;
+                    }
+                    report_failure(c, mgr.get(h.record_id), "damaged_fragment");
+                    c.stats.frames_damaged++;
+                    drain = true;
+                    src.advance(1);
+                    ++stream_pos;
+                    continue;
+                }
             }
-            const uint8_t* payload = p + 40;
+            const uint8_t* payload = p + header_len;
             if (crc32_ieee(payload, h.payload_len) != h.payload_crc) {
                 report_failure(c, mgr.get(h.record_id), "damaged_fragment");
                 c.stats.frames_damaged++;
                 // The declared length cannot be trusted: resynchronise one
                 // byte later and scan for the next self-identifying header.
+                drain = true;
                 src.advance(1);
+                ++stream_pos;
                 continue;
             }
+            // A fully verified frame: framing is trustworthy again.
+            drain = false;
             c.stats.frames_ok++;
             if (h.type == kTypeFrag) {
                 mgr.frag(h, payload);
@@ -874,9 +1131,13 @@ int main(int argc, char** argv) {
             }
             size_t pad = frame_pad(h.payload_len);
             src.advance(frame_need);
+            stream_pos += frame_need;
             if (pad != 0) {
                 const uint8_t* q = nullptr;
-                if (src.peek(pad, &q)) src.advance(pad);
+                if (src.peek(pad, &q)) {
+                    src.advance(pad);
+                    stream_pos += pad;
+                }
             }
         }
         c.stats.bytes_read = src.bytes_read();

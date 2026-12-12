@@ -18,33 +18,44 @@ import sys
 import zlib
 
 MAGIC = b"GWR1"
+HDR_LEN = 40
+HDR_LEN_V2 = 48
 
 
-def hdr(typ, rec, seq, payload_len, payload_crc, bad_header_crc=False):
-    h = bytearray(40)
+def hdr(typ, rec, seq, payload_len, payload_crc, bad_header_crc=False,
+        version=1, stream_off=0):
+    hlen = HDR_LEN_V2 if version == 2 else HDR_LEN
+    h = bytearray(hlen)
     h[0:4] = MAGIC
-    h[4] = 1
+    h[4] = version
     h[5] = typ
-    h[7] = 40
+    h[7] = hlen
     struct.pack_into("<I", h, 12, payload_len)
     struct.pack_into("<Q", h, 16, rec)
     struct.pack_into("<Q", h, 24, seq)
     struct.pack_into("<I", h, 32, payload_crc)
-    hc = zlib.crc32(bytes(h[12:40])) & 0xFFFFFFFF
+    if version == 2:
+        # Version 2 adds the absolute stream offset at [40,48) and the header
+        # CRC covers [12,48).
+        struct.pack_into("<Q", h, 40, stream_off)
+        hc = zlib.crc32(bytes(h[12:48])) & 0xFFFFFFFF
+    else:
+        hc = zlib.crc32(bytes(h[12:40])) & 0xFFFFFFFF
     if bad_header_crc:
         hc ^= 0x5A5A5A5A
     struct.pack_into("<I", h, 8, hc)
     return bytes(h)
 
 
-def frag(rec, seq, data, bad_crc=False):
+def frag(rec, seq, data, bad_crc=False, version=1, stream_off=0):
     c = zlib.crc32(data) & 0xFFFFFFFF
     if bad_crc:
         c ^= 0xDEADBEEF
-    return hdr(1, rec, seq, len(data), c) + data + b"\0" * ((8 - len(data) % 8) % 8)
+    return (hdr(1, rec, seq, len(data), c, version=version, stream_off=stream_off)
+            + data + b"\0" * ((8 - len(data) % 8) % 8))
 
 
-def end(rec, length, data, bad_hash=False, bad_crc=False):
+def end(rec, length, data, bad_hash=False, bad_crc=False, version=1, stream_off=0):
     crc = zlib.crc32(data) & 0xFFFFFFFF
     sha = hashlib.sha256(data).digest()
     if bad_hash:
@@ -52,8 +63,16 @@ def end(rec, length, data, bad_hash=False, bad_crc=False):
     if bad_crc:
         crc ^= 0x11111111
     p = struct.pack("<Q", length) + struct.pack("<I", crc) + sha
-    return hdr(2, rec, length, len(p), zlib.crc32(p) & 0xFFFFFFFF) + p + b"\0" * (
-        (8 - len(p) % 8) % 8)
+    return (hdr(2, rec, length, len(p), zlib.crc32(p) & 0xFFFFFFFF,
+                version=version, stream_off=stream_off)
+            + p + b"\0" * ((8 - len(p) % 8) % 8))
+
+
+def frame_len(frame):
+    """Total on-wire length of a frame built by hdr()/frag()/end()."""
+    hlen = HDR_LEN_V2 if frame[4] == 2 else HDR_LEN
+    payload_len = struct.unpack_from("<I", frame, 12)[0]
+    return hlen + payload_len + (8 - payload_len % 8) % 8
 
 
 def end_frame(rec, length, payload):

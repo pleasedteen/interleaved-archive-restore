@@ -1,4 +1,9 @@
-// gwgen: reference generator for the GWR1 capture archive format.
+// gwgen: reference generator for the GWR1/GWR2 capture archive format.
+//
+// Every emitter accepts --v2: version 2 frames use a 48-byte header whose
+// final u64 is the frame's absolute stream offset, letting a reader prove
+// frame boundaries during resynchronisation.  Without --v2 the legacy 40-byte
+// version-1 framing is emitted.
 //
 // Modes:
 //
@@ -94,9 +99,49 @@ void hash_record(uint64_t seed, uint64_t rec, uint64_t len, uint32_t* crc_out, u
     sha.final(sha_out);
 }
 
+// Stream-wide framing version.  Version 1 (default) emits the legacy 40-byte
+// headers; version 2 emits 48-byte headers carrying each frame's absolute
+// stream offset, which lets a reader prove where frame boundaries are.
+namespace {
+int g_version = kVersion;
+// Number of bytes already emitted to the current output stream.  Version 2
+// headers record this as the frame's absolute stream offset; reset whenever a
+// new output stream is (re)opened (every `make` starts an empty stream, and
+// `frag|end|abort` append to one).
+uint64_t g_stream_offset = 0;
+
+void wr_u64(uint8_t* p, uint64_t v) {
+    for (int i = 0; i < 8; ++i) p[i] = static_cast<uint8_t>(v >> (8 * i));
+}
+}  // namespace
+
 void emit_header(std::vector<uint8_t>& out, uint8_t type, uint64_t rec, uint64_t seq,
                  uint32_t payload_len, uint32_t payload_crc) {
-    uint8_t h[40];
+    if (g_version == kVersion2) {
+        uint8_t h[kHeaderLen2];
+        std::memset(h, 0, sizeof h);
+        h[0] = kMagic0;
+        h[1] = kMagic1;
+        h[2] = kMagic2;
+        h[3] = kMagic3;
+        h[4] = kVersion2;
+        h[5] = type;
+        h[7] = kHeaderLen2;
+        wr_u64(h + 12, payload_len);
+        wr_u64(h + 16, rec);
+        wr_u64(h + 24, seq);
+        wr_u64(h + 32, payload_crc);
+        // h[36..40) reserved, already zero
+        wr_u64(h + 40, static_cast<uint64_t>(g_stream_offset));  // absolute stream offset
+        uint32_t hc = crc32_ieee(h + 12, 36);
+        h[8] = static_cast<uint8_t>(hc);
+        h[9] = static_cast<uint8_t>(hc >> 8);
+        h[10] = static_cast<uint8_t>(hc >> 16);
+        h[11] = static_cast<uint8_t>(hc >> 24);
+        out.insert(out.end(), h, h + kHeaderLen2);
+        return;
+    }
+    uint8_t h[kHeaderLen];
     std::memset(h, 0, sizeof h);
     h[0] = kMagic0;
     h[1] = kMagic1;
@@ -120,7 +165,7 @@ void emit_header(std::vector<uint8_t>& out, uint8_t type, uint64_t rec, uint64_t
     h[9] = static_cast<uint8_t>(hc >> 8);
     h[10] = static_cast<uint8_t>(hc >> 16);
     h[11] = static_cast<uint8_t>(hc >> 24);
-    out.insert(out.end(), h, h + 40);
+    out.insert(out.end(), h, h + kHeaderLen);
 }
 
 struct Out {
@@ -131,6 +176,10 @@ struct Out {
     bool append = true;
 
     void open() {
+        // Version 2 frame offsets are measured from the start of the stream
+        // each command produces.  Single-frame `frag|end|abort` commands only
+        // make sense as the first frame of a v2 stream.
+        g_stream_offset = 0;
         if (path == "-") {
             stdio = true;
             return;
@@ -154,6 +203,7 @@ struct Out {
                 }
                 done += static_cast<size_t>(w);
             }
+            g_stream_offset += b.size();
             return;
         }
         size_t done = 0;
@@ -166,6 +216,7 @@ struct Out {
             }
             done += static_cast<size_t>(w);
         }
+        g_stream_offset += b.size();
     }
 
     void close() {
@@ -233,6 +284,7 @@ int cmd_make(int argc, char** argv) {
         std::string a = argv[i];
         if (a == "--out") outpath = argv[++i];
         else if (a == "--interleave") interleave = true;
+        else if (a == "--v2") g_version = kVersion2;
         else if (a == "--fragment-max") frag_max = parse_u64(argv[++i]);
         else if (a == "--seed") seed = parse_u64(argv[++i]);
         else if (a == "--id") next_id = parse_u64(argv[++i]);
@@ -391,6 +443,7 @@ int cmd_frag(int argc, char** argv) {
         if (a == "--out") outpath = argv[++i];
         else if (a == "--id") rec = parse_u64(argv[++i]);
         else if (a == "--seq") seq = parse_u64(argv[++i]);
+        else if (a == "--v2") g_version = kVersion2;
         else if (a == "--len") len = parse_u64(argv[++i]);
         else if (a == "--seed") seed = parse_u64(argv[++i]);
         else if (a == "--crc") crc = static_cast<int64_t>(parse_u64(argv[++i]));
@@ -444,6 +497,7 @@ int cmd_end(int argc, char** argv) {
         if (a == "--out") outpath = argv[++i];
         else if (a == "--id") rec = parse_u64(argv[++i]);
         else if (a == "--record") len = parse_u64(argv[++i]);
+        else if (a == "--v2") g_version = kVersion2;
         else if (a == "--seed") seed = parse_u64(argv[++i]);
         else if (a == "--sha") shahex = argv[++i];
         else if (a == "--crc") crc = static_cast<int64_t>(parse_u64(argv[++i]));
@@ -482,6 +536,7 @@ int cmd_abort(int argc, char** argv) {
         std::string a = argv[i];
         if (a == "--out") outpath = argv[++i];
         else if (a == "--id") rec = parse_u64(argv[++i]);
+        else if (a == "--v2") g_version = kVersion2;
         else if (a == "--text") text = argv[++i];
         else {
             std::fprintf(stderr, "gwgen abort: unknown option %s\n", a.c_str());
@@ -509,29 +564,46 @@ int cmd_dump(int argc, char** argv) {
     }
     std::vector<uint8_t> buf;
     int c;
-    uint64_t offset = 0;
     while ((c = std::fgetc(f)) != EOF) buf.push_back(static_cast<uint8_t>(c));
     std::fclose(f);
     size_t i = 0;
-    while (i + 40 <= buf.size()) {
+    while (i + kHeaderLen <= buf.size()) {
         Header h;
-        if (parse_fixed_header(buf.data() + i, &h) &&
-            i + 40 + h.payload_len <= buf.size() &&
-            crc32_ieee(buf.data() + i + 40, h.payload_len) == h.payload_crc) {
-            std::printf("{\"offset\":%llu,\"type\":\"%s\",\"record_id\":%llu,\"seq\":%llu,"
-                        "\"payload_len\":%u}\n",
+        size_t hlen;
+        bool v2 = i + kHeaderLen2 <= buf.size() &&
+                  header_probe(buf.data() + i, kVersion2, kHeaderLen2);
+        if (v2) {
+            if (!parse_v2_header(buf.data() + i, &h)) {
+                ++i;
+                continue;
+            }
+            hlen = kHeaderLen2;
+        } else {
+            if (!parse_fixed_header(buf.data() + i, &h)) {
+                ++i;
+                continue;
+            }
+            hlen = kHeaderLen;
+        }
+        if (i + hlen + h.payload_len <= buf.size() &&
+            crc32_ieee(buf.data() + i + hlen, h.payload_len) == h.payload_crc) {
+            std::string extra;
+            if (v2)
+                extra = ",\"stream_offset\":" +
+                        std::to_string(static_cast<unsigned long long>(h.stream_off));
+            std::printf("{\"offset\":%llu,\"version\":%u,\"type\":\"%s\",\"record_id\":%llu,"
+                        "\"seq\":%llu,\"payload_len\":%u%s}\n",
                         static_cast<unsigned long long>(i),
+                        static_cast<unsigned>(h.version),
                         h.type == kTypeFrag ? "frag" : h.type == kTypeEnd ? "end" : "abort",
                         static_cast<unsigned long long>(h.record_id),
-                        static_cast<unsigned long long>(h.seq), h.payload_len);
-            size_t next = i + 40 + h.payload_len + frame_pad(h.payload_len);
+                        static_cast<unsigned long long>(h.seq), h.payload_len, extra.c_str());
+            size_t next = i + hlen + h.payload_len + frame_pad(h.payload_len);
             i = next > i ? next : i + 1;
-            offset = i;
         } else {
             ++i;
         }
     }
-    (void)offset;
     return 0;
 }
 
